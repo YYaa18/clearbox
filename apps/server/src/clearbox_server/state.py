@@ -5,12 +5,22 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from clearbox_canonical_types import redact_value
+
+
+class CommitCancelledError(RuntimeError):
+    """Raised when cancellation arrives before or while waiting for the commit write lock."""
+
+
+class CommitTimedOutError(TimeoutError):
+    """Raised when the run deadline expires before or while waiting for the commit write lock."""
 
 
 class SessionVersionConflictError(RuntimeError):
@@ -234,19 +244,59 @@ class LocalDatabase:
         expected_version: int,
         new_state: dict[str, Any],
         outputs: dict[str, Any],
-        duration_ms: float,
+        start_ms: float | None = None,
+        now_ms_fn: Callable[[], float] | None = None,
+        deadline_ms: float | None = None,
+        cancel_event: threading.Event | None = None,
+        duration_ms: float = 0.0,
         ended_at: str | None = None,
     ) -> int:
-        """Atomically commit session state (optimistic version check) + succeeded run status."""
-        now = ended_at or _utc_now_iso()
+        """Atomically commit session state (optimistic version check) + succeeded run status.
+
+        Bounded write-lock wait: respects ``deadline_ms`` and ``cancel_event`` both during
+        SQLite ``BEGIN IMMEDIATE`` retries and immediately after acquiring the write lock.
+        """
         safe_state = self._redact(new_state)
         safe_outputs = self._redact(outputs)
         state_json = json.dumps(safe_state, ensure_ascii=False)
         outputs_json = json.dumps(safe_outputs, ensure_ascii=False)
 
+        clock_fn = now_ms_fn if now_ms_fn is not None else (lambda: time.monotonic() * 1000.0)
+
+        def _check_commit_guards() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CommitCancelledError("Run cancelled while waiting to commit session state.")
+            if deadline_ms is not None and clock_fn() >= deadline_ms:
+                raise CommitTimedOutError(
+                    "Run exceeded timeout_ms while waiting for SQLite commit lock."
+                )
+
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            # Use short busy_timeout so our loop stays responsive to cancel/deadline.
+            self._conn.execute("PRAGMA busy_timeout=10")
             try:
+                while True:
+                    _check_commit_guards()
+                    try:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                            raise
+                        _check_commit_guards()
+                        sleep_s = 0.005
+                        if deadline_ms is not None:
+                            rem_s = (deadline_ms - clock_fn()) / 1000.0
+                            if rem_s <= 0:
+                                raise CommitTimedOutError(
+                                    "Run exceeded timeout_ms while waiting for SQLite commit lock."
+                                ) from exc
+                            sleep_s = min(sleep_s, rem_s)
+                        time.sleep(sleep_s)
+
+                # Re-verify cancel & deadline AFTER acquiring the SQLite write lock!
+                _check_commit_guards()
+
                 row = self._conn.execute(
                     "SELECT version FROM sessions WHERE project_id = ? AND session_id = ?",
                     (project_id, session_id),
@@ -257,6 +307,12 @@ class LocalDatabase:
                     raise SessionVersionConflictError(session_id, expected_version, actual_version)
 
                 next_version = expected_version + 1
+                now = ended_at or _utc_now_iso()
+                final_dur = (
+                    max(0.0, clock_fn() - start_ms)
+                    if start_ms is not None
+                    else max(0.0, float(duration_ms))
+                )
                 if row is None:
                     self._conn.execute(
                         """
@@ -287,15 +343,20 @@ class LocalDatabase:
                         outputs_json = ?, ended_at = ?, duration_ms = ?
                     WHERE run_id = ?
                     """,
-                    (next_version, outputs_json, now, max(0.0, float(duration_ms)), run_id),
+                    (next_version, outputs_json, now, final_dur, run_id),
                 )
                 self._conn.execute("COMMIT")
                 return next_version
-            except SessionVersionConflictError:
+            except (SessionVersionConflictError, CommitCancelledError, CommitTimedOutError):
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
+            finally:
+                self._conn.execute("PRAGMA busy_timeout=5000")
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:

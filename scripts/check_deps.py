@@ -46,7 +46,17 @@ def audit_python(label: str, python_exe: Path) -> tuple[bool, dict[str, object]]
     req_file.write_text("\n".join(reqs) + "\n", encoding="utf-8")
 
     proc = subprocess.run(
-        [sys.executable, "-m", "pip_audit", "-r", str(req_file), "-f", "json", "--no-deps"],
+        [
+            sys.executable,
+            "-m",
+            "pip_audit",
+            "-r",
+            str(req_file),
+            "-f",
+            "json",
+            "--disable-pip",
+            "--no-deps",
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -56,11 +66,25 @@ def audit_python(label: str, python_exe: Path) -> tuple[bool, dict[str, object]]
     except json.JSONDecodeError:
         report = {"raw_stdout": proc.stdout.strip(), "raw_stderr": proc.stderr.strip()}
 
-    if proc.returncode != 0:
+    expected_names = {
+        line.split("==", 1)[0].strip().lower().replace("_", "-") for line in reqs if "==" in line
+    }
+    audited_items = report.get("dependencies", []) if isinstance(report, dict) else []
+    audited_names = {
+        str(item.get("name", "")).strip().lower().replace("_", "-")
+        for item in audited_items
+        if isinstance(item, dict)
+    }
+    missing = sorted(expected_names - audited_names)
+
+    if proc.returncode != 0 or missing:
         return False, {
             "target": label,
             "time": timestamp,
             "exit_code": proc.returncode,
+            "packages_expected": len(expected_names),
+            "packages_audited": len(audited_names),
+            "missing_packages": missing,
             "report": report,
             "stderr": proc.stderr.strip(),
         }
@@ -68,6 +92,8 @@ def audit_python(label: str, python_exe: Path) -> tuple[bool, dict[str, object]]
         "target": label,
         "time": timestamp,
         "packages_checked": len(reqs),
+        "packages_audited": len(audited_names),
+        "missing_packages": [],
         "packages": sorted(reqs),
         "report": report,
     }

@@ -11,9 +11,15 @@ from typing import Any, Protocol
 
 from clearbox_canonical_types import (
     CLEARBOX_ATTEMPT,
+    CLEARBOX_MODEL_MODE,
+    CLEARBOX_NODE_ID,
+    CLEARBOX_OUTBOUND_CALLED,
     CLEARBOX_SCHEMA_VERSION,
     CLEARBOX_SEMCONV_VERSION,
     ERROR_TYPE,
+    GEN_AI_OPERATION_NAME,
+    GEN_AI_PROVIDER_NAME,
+    GEN_AI_REQUEST_MODEL,
     SEMCONV_VERSION,
     TRACE_SCHEMA_VERSION,
     redact_text,
@@ -23,7 +29,13 @@ from clearbox_canonical_types import (
 )
 from clearbox_server.compiler import ExecutionPlan, PlannedNode
 from clearbox_server.gateway import GatewayError, ModelGateway
-from clearbox_server.state import LocalDatabase, SessionSnapshot, SessionVersionConflictError
+from clearbox_server.state import (
+    CommitCancelledError,
+    CommitTimedOutError,
+    LocalDatabase,
+    SessionSnapshot,
+    SessionVersionConflictError,
+)
 from clearbox_server.worker_manager import WorkerCrashedError, WorkerManager, WorkerTimeoutError
 
 
@@ -138,10 +150,68 @@ class OrchestratorEngine:
         attempt = 1
         retry_snapshot: SessionSnapshot | None = None
         effective_inputs = dict(inputs)
+        initial_defaults = {
+            k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "session"
+        }
         if retry_of_run_id:
             prev = self.db.get_run(retry_of_run_id)
             if prev is None:
                 raise ValueError(f"retry_of_run_id {retry_of_run_id!r} not found.")
+            # S2 (FATAL): Strictly refuse retrying against a different project, session, plan, or inputs!
+            mismatch_reasons: list[str] = []
+            if str(prev["project_id"]) != project_id:
+                mismatch_reasons.append(
+                    f"project_id mismatch (original={prev['project_id']!r}, requested={project_id!r})"
+                )
+            if str(prev["session_id"]) != session_id:
+                mismatch_reasons.append(
+                    f"session_id mismatch (original={prev['session_id']!r}, requested={session_id!r})"
+                )
+            if str(prev["plan_hash"]) != plan.plan_hash:
+                mismatch_reasons.append(
+                    f"plan_hash mismatch (original={prev['plan_hash']!r}, requested={plan.plan_hash!r})"
+                )
+            if effective_inputs and redact_value(
+                effective_inputs, extra_literals=self.secret_literals
+            ) != prev.get("inputs"):
+                mismatch_reasons.append("inputs mismatch against original run")
+            if mismatch_reasons:
+                err_payload = redact_value(
+                    {
+                        "error_type": "retry_target_mismatch",
+                        "message": "Refused retry: " + "; ".join(mismatch_reasons),
+                        "suggestion": "Retry with the exact original project_id, session_id, plan, and inputs.",
+                    },
+                    extra_literals=self.secret_literals,
+                )
+                cur_snap = self.db.get_session(
+                    project_id, session_id, initial_defaults=initial_defaults
+                )
+                return RunResult(
+                    run_id=run_id,
+                    status="failed",
+                    plan_hash=plan.plan_hash,
+                    session_id=session_id,
+                    initial_session_version=cur_snap.version,
+                    final_session_version=None,
+                    attempt=int(prev["attempt"]) + 1,
+                    retry_of_run_id=retry_of_run_id,
+                    model_mode=gateway.mode,
+                    outbound_attempts=0,
+                    outputs=None,
+                    error=err_payload,
+                    dispatched_nodes=[],
+                    steps_used=0,
+                    duration_ms=max(0.0, self.clock.now_ms() - start_ms),
+                    captured_requests=[],
+                    state_before=redact_value(
+                        cur_snap.to_dict(), extra_literals=self.secret_literals
+                    ),
+                    state_after=redact_value(
+                        cur_snap.to_dict(), extra_literals=self.secret_literals
+                    ),
+                    trace_events=[],
+                )
             attempt = int(prev["attempt"]) + 1
             retry_snapshot = SessionSnapshot(
                 project_id=str(prev["project_id"]),
@@ -152,9 +222,6 @@ class OrchestratorEngine:
             if not effective_inputs:
                 effective_inputs = dict(prev.get("inputs") or {})
 
-        initial_defaults = {
-            k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "session"
-        }
         snapshot = (
             override_initial_snapshot
             or retry_snapshot
@@ -162,7 +229,8 @@ class OrchestratorEngine:
         )
         # Derive deterministic logical turn number for replay matching (FIX-02).
         logical_turn = snapshot.version + 1
-        run_provenance: list[dict[str, Any]] = []
+        # Key provenance by emitting node_id so unconnected sibling nodes never mix (M2-10 prep).
+        run_provenance_by_node: dict[str, list[dict[str, Any]]] = {}
         run_state: dict[str, Any] = {
             k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "run"
         }
@@ -269,9 +337,11 @@ class OrchestratorEngine:
                 dispatched_nodes=dispatched_nodes,
                 steps_used=steps_used,
                 duration_ms=dur,
-                captured_requests=list(gateway.captured_requests),
-                state_before=snapshot.to_dict(),
-                state_after=after_snap.to_dict(),
+                captured_requests=redact_value(
+                    list(gateway.captured_requests), extra_literals=self.secret_literals
+                ),
+                state_before=redact_value(snapshot.to_dict(), extra_literals=self.secret_literals),
+                state_after=redact_value(after_snap.to_dict(), extra_literals=self.secret_literals),
                 trace_events=self.db.get_trace_events(run_id),
             )
 
@@ -366,7 +436,9 @@ class OrchestratorEngine:
                     nonlocal steps_used, last_gateway_error
                     if method == "trace/emit":
                         if params.get("event_type") == "provenance.recorded":
-                            run_provenance.extend(list(params.get("clearbox.source_map") or []))
+                            run_provenance_by_node.setdefault(current_node.id, []).extend(
+                                list(params.get("clearbox.source_map") or [])
+                            )
                         emit(
                             execution_id=f"exec-{run_id}-ev-{uuid.uuid4().hex[:6]}",
                             parent_execution_id=current_node_exec_id,
@@ -387,22 +459,32 @@ class OrchestratorEngine:
                         call_start_ms = self.clock.now_ms()
                         chat_params = dict(params)
                         chat_params["turn"] = logical_turn
-                        if not chat_params.get("provenance") and run_provenance:
-                            chat_params["provenance"] = list(run_provenance)
+                        if not chat_params.get("provenance"):
+                            upstream = plan.upstream_nodes(current_node.id)
+                            linked_prov: list[dict[str, Any]] = []
+                            for up_nid in upstream:
+                                linked_prov.extend(run_provenance_by_node.get(up_nid, []))
+                            if linked_prov:
+                                chat_params["provenance"] = linked_prov
+                        started_payload: dict[str, Any] = {
+                            CLEARBOX_SCHEMA_VERSION: TRACE_SCHEMA_VERSION,
+                            CLEARBOX_SEMCONV_VERSION: SEMCONV_VERSION,
+                            CLEARBOX_NODE_ID: current_node.id,
+                            CLEARBOX_MODEL_MODE: gateway.mode,
+                            CLEARBOX_OUTBOUND_CALLED: False,
+                            GEN_AI_OPERATION_NAME: "chat",
+                            GEN_AI_PROVIDER_NAME: "clearbox.replay",
+                            GEN_AI_REQUEST_MODEL: str(
+                                (chat_params.get("request") or {}).get("model", "")
+                            ),
+                        }
                         emit(
                             execution_id=call_exec_id,
                             parent_execution_id=current_node_exec_id,
                             event_type="gen_ai.chat.started",
                             status="running",
                             node_id=current_node.id,
-                            payload={
-                                "clearbox.node_id": current_node.id,
-                                "clearbox.model_mode": gateway.mode,
-                                "gen_ai.operation.name": "chat",
-                                "gen_ai.request.model": str(
-                                    (chat_params.get("request") or {}).get("model", "")
-                                ),
-                            },
+                            payload=started_payload,
                         )
                         try:
                             resp, otel_attrs = gateway.chat(chat_params)
@@ -638,16 +720,37 @@ class OrchestratorEngine:
                 },
             )
 
-        total_dur = max(0.0, self.clock.now_ms() - start_ms)
+        deadline_ms = start_ms + timeout_ms
         try:
             final_version = self.db.atomic_commit_run(
                 run_id=run_id,
-                project_id=project_id,
-                session_id=session_id,
+                project_id=snapshot.project_id,
+                session_id=snapshot.session_id,
                 expected_version=snapshot.version,
                 new_state=new_session_state,
                 outputs=final_outputs,
-                duration_ms=total_dur,
+                start_ms=start_ms,
+                now_ms_fn=self.clock.now_ms,
+                deadline_ms=deadline_ms,
+                cancel_event=cancel_event,
+            )
+        except CommitCancelledError as exc:
+            return finalize_non_success(
+                "cancelled",
+                {
+                    "error_type": "cancelled",
+                    "message": str(exc),
+                    "suggestion": "Retry when ready.",
+                },
+            )
+        except CommitTimedOutError as exc:
+            return finalize_non_success(
+                "timed_out",
+                {
+                    "error_type": "timed_out",
+                    "message": str(exc),
+                    "suggestion": "Increase spec.limits.timeout_ms or reduce lock contention.",
+                },
             )
         except SessionVersionConflictError as exc:
             return finalize_non_success(
@@ -661,6 +764,8 @@ class OrchestratorEngine:
                 },
             )
 
+        total_dur = max(0.0, self.clock.now_ms() - start_ms)
+        safe_outputs = redact_value(final_outputs, extra_literals=self.secret_literals)
         emit(
             execution_id=root_exec_id,
             parent_execution_id=None,
@@ -670,29 +775,33 @@ class OrchestratorEngine:
             payload={
                 CLEARBOX_SCHEMA_VERSION: TRACE_SCHEMA_VERSION,
                 "final_session_version": final_version,
-                "outputs": final_outputs,
+                "outputs": safe_outputs,
                 "steps_used": steps_used,
             },
         )
-        after_snap = self.db.get_session(project_id, session_id, initial_defaults=initial_defaults)
+        after_snap = self.db.get_session(
+            snapshot.project_id, snapshot.session_id, initial_defaults=initial_defaults
+        )
         return RunResult(
             run_id=run_id,
             status="succeeded",
             plan_hash=plan.plan_hash,
-            session_id=session_id,
+            session_id=snapshot.session_id,
             initial_session_version=snapshot.version,
             final_session_version=final_version,
             attempt=attempt,
             retry_of_run_id=retry_of_run_id,
             model_mode=gateway.mode,
             outbound_attempts=gateway.outbound_attempts,
-            outputs=final_outputs,
+            outputs=safe_outputs,
             error=None,
             dispatched_nodes=dispatched_nodes,
             steps_used=steps_used,
             duration_ms=total_dur,
-            captured_requests=list(gateway.captured_requests),
-            state_before=snapshot.to_dict(),
-            state_after=after_snap.to_dict(),
+            captured_requests=redact_value(
+                list(gateway.captured_requests), extra_literals=self.secret_literals
+            ),
+            state_before=redact_value(snapshot.to_dict(), extra_literals=self.secret_literals),
+            state_after=redact_value(after_snap.to_dict(), extra_literals=self.secret_literals),
             trace_events=self.db.get_trace_events(run_id),
         )

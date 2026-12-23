@@ -499,14 +499,29 @@ def validate_ir_semantics(
             )
         commit_targets.add(target_state)
         state_type = state[target_state]["type"]
-        for s_idx, src_ref in enumerate(commit_rule.get("from", [])):
+        update_mode = state[target_state]["update"]
+        sources_list = commit_rule.get("from", [])
+        if update_mode == "replace" and len(sources_list) != 1:
+            issues.append(
+                ValidationIssue(
+                    code="IR_INVALID_COMMIT",
+                    field_path=f"$.spec.commit[{idx}].from",
+                    message=(
+                        f"Commit rule for state {target_state!r} with update='replace' "
+                        f"requires exactly 1 source, got {len(sources_list)}."
+                    ),
+                    suggestion="Use update='append' for multiple sources or provide a single matching source.",
+                )
+            )
+        for s_idx, src_ref in enumerate(sources_list):
             src_type = _resolve_source_type(src_ref, f"$.spec.commit[{idx}].from[{s_idx}]")
             if src_type is None:
                 continue
-            if state_type == "MessageList" and src_type in {"Message", "MessageList"}:
-                continue
-            if state_type == "DocumentList" and src_type in {"Document", "DocumentList"}:
-                continue
+            if update_mode == "append":
+                if state_type == "MessageList" and src_type in {"Message", "MessageList"}:
+                    continue
+                if state_type == "DocumentList" and src_type in {"Document", "DocumentList"}:
+                    continue
             if src_type != state_type:
                 issues.append(
                     ValidationIssue(
@@ -514,9 +529,9 @@ def validate_ir_semantics(
                         field_path=f"$.spec.commit[{idx}].from[{s_idx}]",
                         message=(
                             f"Commit source {src_ref!r} ({src_type}) is incompatible with "
-                            f"state {target_state!r} ({state_type})."
+                            f"state {target_state!r} ({state_type}, update={update_mode!r})."
                         ),
-                        suggestion="Ensure commit source types match or can append to target state.",
+                        suggestion="Ensure commit source types match or use update='append' for list elements.",
                     )
                 )
 

@@ -74,6 +74,24 @@ class ExecutionPlan:
     def node_map(self) -> dict[str, PlannedNode]:
         return {n.id: n for n in self.nodes}
 
+    def upstream_nodes(self, node_id: str) -> tuple[str, ...]:
+        """Return transitive upstream node IDs connected into ``node_id`` in plan order."""
+        nmap = self.node_map()
+        visited: set[str] = set()
+        stack = [node_id]
+        while stack:
+            cur = stack.pop()
+            pnode = nmap.get(cur)
+            if pnode is None:
+                continue
+            for b in pnode.input_bindings:
+                if b.source_kind == "node":
+                    owner = b.source_ref.split(".", 1)[0]
+                    if owner not in visited:
+                        visited.add(owner)
+                        stack.append(owner)
+        return tuple(nid for nid in self.execution_order if nid in visited)
+
     def resolved_model_map(self) -> dict[str, str]:
         """Resolve logical resource refs (e.g. models/lesson-chat -> lesson-chat-v1)."""
         resolved: dict[str, str] = {}
@@ -143,19 +161,22 @@ def compute_plan_hash(ir: AgentIR) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _load_registered_node_schemas(
+def _load_registered_node_meta(
     plugin_dirs: tuple[Path, ...] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load config_schema and metadata from installed plugin manifests without importing plugin code."""
-    schemas: dict[str, dict[str, Any]] = {}
+    """Load capability and config_schema from installed plugin manifests without importing plugin code."""
+    meta: dict[str, dict[str, Any]] = {}
     dirs = plugin_dirs if plugin_dirs is not None else (resolve_native_plugin_dir(),)
     for pdir in dirs:
         if not (pdir / "plugin.yaml").exists():
             continue
         manifest = load_plugin_manifest(pdir, validate_contracts=False)
         for entry in manifest.provides:
-            schemas[entry.node] = entry.config_schema
-    return schemas
+            meta[entry.node] = {
+                "capability": entry.capability,
+                "config_schema": entry.config_schema,
+            }
+    return meta
 
 
 def compile_agent_ir(
@@ -165,6 +186,30 @@ def compile_agent_ir(
     registered_impls: dict[str, dict[str, Any]] | None = None,
 ) -> ExecutionPlan:
     """Validate and compile an AgentIR into a deterministic ExecutionPlan."""
+    from clearbox_spec import BUILTIN_CAPABILITY_PORTS
+
+    known_caps = set((capability_ports or BUILTIN_CAPABILITY_PORTS).keys())
+    impl_meta = registered_impls if registered_impls is not None else _load_registered_node_meta()
+    for info in impl_meta.values():
+        if isinstance(info, dict) and isinstance(info.get("capability"), str):
+            known_caps.add(info["capability"])
+
+    # Pre-check unknown capability names cleanly before generic validation
+    cap_issues: list[ValidationIssue] = []
+    for idx, node in enumerate(ir.nodes):
+        if node.capability not in known_caps:
+            cap_issues.append(
+                ValidationIssue(
+                    code="IR_UNKNOWN_CAPABILITY",
+                    field_path=f"$.spec.nodes[{idx}].capability",
+                    message=f"Unknown capability {node.capability!r}.",
+                    suggestion=f"Use a supported capability: {sorted(known_caps)}.",
+                    node_id=node.id,
+                )
+            )
+    if cap_issues:
+        raise IRValidationError(ValidationResult(issues=tuple(cap_issues)))
+
     raw = dump_agent_ir(ir)
     validation: ValidationResult = validate_ir_dict(
         raw, load_schema(), capability_ports=capability_ports
@@ -172,24 +217,46 @@ def compile_agent_ir(
     if not validation.is_valid:
         raise IRValidationError(validation)
 
-    # Validate node impl existence & config against plugin config_schema (FIX-03)
-    impl_schemas = (
-        registered_impls if registered_impls is not None else _load_registered_node_schemas()
-    )
+    # Validate node impl existence, capability<->impl match, & config_schema (FIX-03 / r3 3.2)
     compile_issues: list[ValidationIssue] = []
     for idx, node in enumerate(ir.nodes):
-        if node.impl not in impl_schemas:
+        if node.impl not in impl_meta:
             compile_issues.append(
                 ValidationIssue(
                     code="IR_UNKNOWN_IMPL",
                     field_path=f"$.spec.nodes[{idx}].impl",
                     message=f"Unknown node implementation {node.impl!r}.",
-                    suggestion=f"Use a registered implementation: {sorted(impl_schemas)}.",
+                    suggestion=f"Use a registered implementation: {sorted(impl_meta)}.",
                     node_id=node.id,
                 )
             )
             continue
-        cfg_validator = Draft202012Validator(impl_schemas[node.impl])
+        entry_meta = impl_meta[node.impl]
+        expected_cap = (
+            entry_meta.get("capability")
+            if isinstance(entry_meta, dict) and "config_schema" in entry_meta
+            else None
+        )
+        cfg_schema = (
+            entry_meta["config_schema"]
+            if isinstance(entry_meta, dict) and "config_schema" in entry_meta
+            else entry_meta
+        )
+        if expected_cap is not None and node.capability != expected_cap:
+            compile_issues.append(
+                ValidationIssue(
+                    code="IR_CAPABILITY_IMPL_MISMATCH",
+                    field_path=f"$.spec.nodes[{idx}].impl",
+                    message=(
+                        f"Implementation {node.impl!r} provides capability {expected_cap!r}, "
+                        f"but node {node.id!r} declares {node.capability!r}."
+                    ),
+                    suggestion=f"Change capability to {expected_cap!r} or select an implementation for {node.capability!r}.",
+                    node_id=node.id,
+                )
+            )
+            continue
+        cfg_validator = Draft202012Validator(cfg_schema)
         for err in sorted(
             cfg_validator.iter_errors(node.config), key=lambda e: list(e.absolute_path)
         ):

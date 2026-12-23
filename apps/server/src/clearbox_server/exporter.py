@@ -120,9 +120,13 @@ def export_minimal_python(
             )
 
     indented_nodes = "\n\n".join(
-        "\n".join(f"    {line}" if line else "" for line in snippet.splitlines())
+        "    steps_used += 1\n"
+        "    if steps_used > MAX_STEPS:\n"
+        "        raise RuntimeError(f'limit_exceeded: exceeded max_steps={MAX_STEPS}')\n"
+        + "\n".join(f"    {line}" if line else "" for line in snippet.splitlines())
         for snippet in node_snippets
     )
+    max_steps = int(plan.limits.get("max_steps", 32))
 
     main_py = f'''#!/usr/bin/env python3
 """Standalone Clearbox export (generated from ExecutionPlan).
@@ -140,6 +144,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+MAX_STEPS = {max_steps}
 
 
 def _normalize(value: Any) -> Any:
@@ -156,6 +161,41 @@ def _normalize(value: Any) -> Any:
     return value
 
 
+def _strict_equal(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(_strict_equal(x, y) for x, y in zip(a, b))
+    return bool(a == b)
+
+
+def _validate_response(resp: dict[str, Any]) -> None:
+    msg = resp.get("message")
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        raise RuntimeError("invalid_response: message must be an object with role='assistant'")
+    content = msg.get("content")
+    if not isinstance(content, (str, list)):
+        raise RuntimeError(f"invalid_response: message.content must be str or list, got {{type(content).__name__}}")
+    fr = resp.get("finish_reasons")
+    if fr is not None and (not isinstance(fr, list) or not all(isinstance(r, str) for r in fr)):
+        raise RuntimeError(f"invalid_response: finish_reasons must be list[str], got {{fr!r}}")
+    usage = resp.get("usage")
+    if usage is not None:
+        if not isinstance(usage, dict):
+            raise RuntimeError("invalid_response: usage must be an object")
+        for uk in ("input_tokens", "output_tokens"):
+            if uk in usage and usage[uk] is not None:
+                val = usage[uk]
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise RuntimeError(f"invalid_response: {{uk}} must be non-negative int")
+
+
 def run_once(
     inputs: dict[str, Any],
     session_state: dict[str, Any],
@@ -166,6 +206,7 @@ def run_once(
 ) -> dict[str, Any]:
     """Execute one turn of the exported Agent offline in strict replay mode."""
     captured_requests: list[dict[str, Any]] = []
+    steps_used = 0
 
     def call_gateway(
         *,
@@ -174,6 +215,10 @@ def run_once(
         turn: int,
         call_index: int,
     ) -> dict[str, Any]:
+        nonlocal steps_used
+        steps_used += 1
+        if steps_used > MAX_STEPS:
+            raise RuntimeError(f"limit_exceeded: exceeded max_steps={{MAX_STEPS}}")
         norm = _normalize(request)
         captured_requests.append(
             {{
@@ -210,9 +255,14 @@ def run_once(
             raise RuntimeError(
                 f"Replay miss: no entry for logical_node={{logical_node!r}}, call_index={{call_index}}"
             )
-        for entry in idx_cands:
-            if _normalize(entry["request"]) == norm:
-                return dict(entry["response"])
+        matches = [e for e in idx_cands if _strict_equal(_normalize(e["request"]), norm)]
+        if len(matches) == 1:
+            resp = dict(matches[0]["response"])
+            _validate_response(resp)
+            return resp
+        if len(matches) > 1:
+            branches = sorted({{str(e.get("branch", "default")) for e in matches}})
+            raise RuntimeError(f"Replay ambiguous: multiple branches match {{branches}}")
         raise RuntimeError(f"Replay miss in standalone export for {{logical_node!r}}: {{norm}}")
 
 {indented_nodes}

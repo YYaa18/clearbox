@@ -292,13 +292,13 @@ def _check_node_contracts(
                 code_obj = compile(tree, str(tpl_path), "exec")
                 gw_calls: list[dict[str, Any]] = []
 
-                def _exec_tpl(tpl_inputs: dict[str, Any], marker: str) -> dict[str, Any]:
+                def _exec_tpl(tpl_inputs: dict[str, Any], fixed_reply: str) -> dict[str, Any]:
                     def _stub_gateway(**kw: Any) -> dict[str, Any]:
                         gw_calls.append(kw)
                         return {
-                            "id": f"resp-{marker}",
+                            "id": "resp-fixed",
                             "model": kw["request"]["model"],
-                            "message": {"role": "assistant", "content": f"reply-{marker}"},
+                            "message": {"role": "assistant", "content": fixed_reply},
                             "finish_reasons": ["stop"],
                             "usage": {"input_tokens": 10, "output_tokens": 2},
                         }
@@ -314,7 +314,8 @@ def _check_node_contracts(
                         raise ValueError("Template did not assign dict to output_var.")
                     return dict(ns["out_sample_node"])
 
-                out1 = _exec_tpl(inputs, "A")
+                gw_calls.clear()
+                out1 = _exec_tpl(inputs, "CONST_REPLY")
                 if not set(entry.outputs.keys()).issubset(out1.keys()):
                     violations.append(
                         ContractViolation(
@@ -323,14 +324,42 @@ def _check_node_contracts(
                             f"Template output missing declared ports: expected {sorted(entry.outputs)}.",
                         )
                     )
-                elif entry.capability == "model.chat" and not gw_calls:
-                    violations.append(
-                        ContractViolation(
-                            entry.node,
-                            "codegen",
-                            "model.chat template did not invoke call_gateway.",
+                elif entry.capability == "model.chat":
+                    # Check 1: exactly 1 gateway call & exact message list forwarded (FIX-05 / r3 3.5)
+                    if len(gw_calls) != 1:
+                        violations.append(
+                            ContractViolation(
+                                entry.node,
+                                "codegen",
+                                f"model.chat template must call call_gateway once, got {len(gw_calls)}.",
+                            )
                         )
-                    )
+                    else:
+                        sent_msgs = (gw_calls[0].get("request") or {}).get("messages", [])
+                        expected_msgs = inputs.get("messages", [])
+                        sent_pairs = [(m.get("role"), m.get("content")) for m in sent_msgs]
+                        exp_pairs = [(m.get("role"), m.get("content")) for m in expected_msgs]
+                        if sent_pairs != exp_pairs:
+                            violations.append(
+                                ContractViolation(
+                                    entry.node,
+                                    "codegen",
+                                    f"model.chat template altered/dropped input messages: expected {exp_pairs}, sent {sent_pairs}.",
+                                )
+                            )
+                        else:
+                            # Check 2: keep input fixed, change ONLY stub reply -> output must map it!
+                            out_r2 = _exec_tpl(inputs, "CONST_REPLY_2")
+                            if out_r2 == out1:
+                                violations.append(
+                                    ContractViolation(
+                                        entry.node,
+                                        "codegen",
+                                        "model.chat template ignored gateway response (possible hardcoded reply).",
+                                    )
+                                )
+                            else:
+                                checks["codegen"] = True
                 else:
                     varied = dict(inputs)
                     changed_any = False
@@ -348,7 +377,7 @@ def _check_node_contracts(
                             else:
                                 varied[pname] = {**pval, "content": "variant-B"}
                             changed_any = True
-                    out2 = _exec_tpl(varied, "B")
+                    out2 = _exec_tpl(varied, "CONST_REPLY")
                     if changed_any and out1 == out2:
                         violations.append(
                             ContractViolation(

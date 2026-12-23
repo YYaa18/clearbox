@@ -31,6 +31,7 @@ from clearbox_canonical_types import (
     GEN_AI_USAGE_OUTPUT_TOKENS,
     SEMCONV_VERSION,
     TRACE_SCHEMA_VERSION,
+    Message,
     diff_canonical_values,
     redact_text,
     redact_value,
@@ -208,16 +209,35 @@ class RecordingBook:
                 )
             candidates = idx_candidates
 
+        matches: list[dict[str, Any]] = []
         best_diff: list[dict[str, Any]] | None = None
         best_entry_id: str | None = None
         for entry in candidates:
             expected_req = normalize_business_request(entry.get("request", {}))
             diffs = diff_canonical_values(expected_req, norm_req)
             if not diffs:
-                return entry, norm_req
-            if best_diff is None or len(diffs) < len(best_diff):
+                matches.append(entry)
+            elif best_diff is None or len(diffs) < len(best_diff):
                 best_diff = diffs
                 best_entry_id = str(entry.get("id", "?"))
+
+        if len(matches) == 1:
+            return matches[0], norm_req
+        if len(matches) > 1:
+            branches = sorted({str(e.get("branch", "default")) for e in matches})
+            ids = sorted(str(e.get("id", "?")) for e in matches)
+            raise ReplayMissError(
+                f"Replay match is ambiguous for node {logical_node!r}: "
+                f"{len(matches)} entries match (branches={branches}, ids={ids}). "
+                "Specify --branch explicitly.",
+                first_diff={
+                    "path": "$.branch",
+                    "expected": branches,
+                    "actual": "<unspecified>",
+                    "reason": "replay_ambiguous",
+                },
+                available_branches=self.available_branches(),
+            )
 
         assert best_diff is not None
         first = best_diff[0]
@@ -347,24 +367,40 @@ class ModelGateway:
             raise
 
         resp = dict(entry.get("response") or {})
-        # Validate response payload strictly BEFORE declaring success (FIX-04).
+        # Validate response payload strictly BEFORE declaring success (FIX-04 / r3 3.3).
         msg_obj = resp.get("message")
-        if (
-            not isinstance(msg_obj, dict)
-            or msg_obj.get("role") not in {"assistant", "system", "user", "tool"}
-            or "content" not in msg_obj
+        if not isinstance(msg_obj, dict) or msg_obj.get("role") != "assistant":
+            raise GatewayError(
+                "Invalid recorded/model response: 'message' must be an object with role='assistant'.",
+                error_type="invalid_response",
+                suggestion="Ensure recording response.message has role='assistant' and valid content.",
+            )
+        try:
+            validated_msg = Message.model_validate(msg_obj)
+        except Exception as exc:
+            raise GatewayError(
+                f"Invalid recorded/model response message: {exc}",
+                error_type="invalid_response",
+                suggestion="Ensure response.message.content is a string or valid content block list.",
+            ) from exc
+        resp["message"] = validated_msg.model_dump(mode="json")
+
+        finish_reasons = resp.get("finish_reasons")
+        if finish_reasons is not None and (
+            not isinstance(finish_reasons, list)
+            or not all(isinstance(r, str) for r in finish_reasons)
         ):
             raise GatewayError(
-                "Invalid recorded/model response: missing valid 'message' object.",
+                f"Invalid model response finish_reasons: expected list[str], got {finish_reasons!r}.",
                 error_type="invalid_response",
-                suggestion="Ensure recording response.message has valid role and content.",
+                suggestion="Ensure finish_reasons is a list of strings (e.g. ['stop']).",
             )
 
         base_attrs[GEN_AI_RESPONSE_MODEL] = str(resp.get("model", norm_req.get("model", "")))
         if resp.get("id"):
             base_attrs[GEN_AI_RESPONSE_ID] = str(resp["id"])
-        if resp.get("finish_reasons"):
-            base_attrs[GEN_AI_RESPONSE_FINISH_REASONS] = list(resp["finish_reasons"])
+        if finish_reasons is not None:
+            base_attrs[GEN_AI_RESPONSE_FINISH_REASONS] = list(finish_reasons)
 
         usage = resp.get("usage")
         if usage is not None and not isinstance(usage, dict):
