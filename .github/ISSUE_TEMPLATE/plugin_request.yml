@@ -1,0 +1,44 @@
+name: 🧩 插件申请 / Plugin request
+description: 申请支持一个新的 Agent 框架或协议
+labels: ["type: plugin", "post-mvp"]
+body:
+  - type: input
+    id: framework
+    attributes:
+      label: 框架或协议名称
+    validations:
+      required: true
+  - type: input
+    id: repo
+    attributes:
+      label: 官方仓库或文档链接
+    validations:
+      required: true
+  - type: checkboxes
+    id: capabilities
+    attributes:
+      label: 能提供的能力原语
+      options:
+        - label: 模型
+        - label: 提示
+        - label: 记忆
+        - label: 知识
+        - label: 工具
+        - label: 推理
+        - label: 流程
+        - label: 协作
+        - label: 护栏
+        - label: 观测
+  - type: textarea
+    id: highlight
+    attributes:
+      label: 招牌能力
+      description: 这个框架相比已支持的框架，最值得接入的独特能力是什么？
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: 贡献意愿
+      options:
+        - label: 我愿意开发这个插件

@@ -1,0 +1,46 @@
+name: 📚 课程提案 / Lesson proposal
+description: 提议一节新课程或改进已有课程
+labels: ["type: lesson"]
+body:
+  - type: input
+    id: title
+    attributes:
+      label: 课程标题
+      placeholder: 第 N 课：让 Agent 学会……
+    validations:
+      required: true
+  - type: dropdown
+    id: level
+    attributes:
+      label: 难度
+      options:
+        - beginner
+        - intermediate
+        - advanced
+    validations:
+      required: true
+  - type: textarea
+    id: goals
+    attributes:
+      label: 学习目标
+      description: 学完后，学习者能理解或做到什么（2~4 条）
+    validations:
+      required: true
+  - type: input
+    id: prerequisites
+    attributes:
+      label: 前置课程
+      placeholder: chat-basics, memory-basics
+  - type: textarea
+    id: outline
+    attributes:
+      label: 步骤大纲
+      description: 讲解、操作、观察、小测的大致顺序
+    validations:
+      required: true
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: 贡献意愿
+      options:
+        - label: 我愿意编写这节课程

@@ -1,0 +1,47 @@
+name: ✅ 验收缺陷 / Acceptance defect
+description: 里程碑验收中发现的问题（验收方使用）
+labels: ["type: acceptance-defect"]
+body:
+  - type: input
+    id: tag
+    attributes:
+      label: 验收 Tag
+      placeholder: v0.1.0-m3
+    validations:
+      required: true
+  - type: input
+    id: case
+    attributes:
+      label: 用例编号
+      description: 对应 docs/acceptance/acceptance-criteria.md 中的编号；架构约束填 ARCH-N，非功能指标填所属类别
+      placeholder: M3-08
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: 缺陷级别
+      options:
+        - 致命
+        - 严重
+        - 一般
+        - 轻微
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: 预期结果 / 实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据
+      description: 截图、录屏、日志、抓包
