@@ -68,6 +68,7 @@ def audit_python(label: str, python_exe: Path) -> tuple[bool, dict[str, object]]
         "target": label,
         "time": timestamp,
         "packages_checked": len(reqs),
+        "packages": sorted(reqs),
         "report": report,
     }
 

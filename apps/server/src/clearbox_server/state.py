@@ -86,6 +86,7 @@ class LocalDatabase:
                     model_mode TEXT NOT NULL,
                     status TEXT NOT NULL,
                     initial_session_version INTEGER NOT NULL,
+                    initial_state_json TEXT NOT NULL DEFAULT '{}',
                     final_session_version INTEGER,
                     attempt INTEGER NOT NULL DEFAULT 1,
                     retry_of_run_id TEXT,
@@ -112,6 +113,12 @@ class LocalDatabase:
                 );
                 """
             )
+            # Lightweight migration for existing DB files created before r2
+            cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "initial_state_json" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE runs ADD COLUMN initial_state_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
     def _redact(self, obj: Any) -> Any:
         return redact_value(obj, extra_literals=self._secret_literals)
@@ -154,18 +161,21 @@ class LocalDatabase:
         model_mode: str,
         initial_session_version: int,
         inputs: dict[str, Any],
+        initial_state: dict[str, Any] | None = None,
         attempt: int = 1,
         retry_of_run_id: str | None = None,
         started_at: str | None = None,
     ) -> None:
         safe_inputs = self._redact(inputs)
+        safe_init_state = self._redact(initial_state or {})
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO runs (
                     run_id, project_id, session_id, plan_hash, model_mode, status,
-                    initial_session_version, attempt, retry_of_run_id, inputs_json, started_at
-                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                    initial_session_version, initial_state_json, attempt, retry_of_run_id,
+                    inputs_json, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -174,6 +184,7 @@ class LocalDatabase:
                     plan_hash,
                     model_mode,
                     initial_session_version,
+                    json.dumps(safe_init_state, ensure_ascii=False),
                     attempt,
                     retry_of_run_id,
                     json.dumps(safe_inputs, ensure_ascii=False),
@@ -299,6 +310,7 @@ class LocalDatabase:
                 "model_mode": row["model_mode"],
                 "status": row["status"],
                 "initial_session_version": row["initial_session_version"],
+                "initial_state": json.loads(row["initial_state_json"] or "{}"),
                 "final_session_version": row["final_session_version"],
                 "attempt": row["attempt"],
                 "retry_of_run_id": row["retry_of_run_id"],

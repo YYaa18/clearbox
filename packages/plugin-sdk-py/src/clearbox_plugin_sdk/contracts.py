@@ -242,8 +242,11 @@ def _check_node_contracts(
             ContractViolation(entry.node, "trace_mapping", f"Trace mapping raised: {exc}")
         )
 
-    # 5. Codegen template contract (parse + render valid Python syntax)
+    # 5. Codegen template contract: AST non-stub check + actual execution + input sensitivity (FIX-05)
     try:
+        import ast
+        import json as _json
+
         tpl_path = plugin_dir / entry.codegen_path
         env = Environment(
             loader=FileSystemLoader(str(tpl_path.parent)),
@@ -254,6 +257,7 @@ def _check_node_contracts(
         template = env.get_template(tpl_path.name)
         rendered = template.render(
             node_id="sample_node",
+            var_id="sample_node",
             config=config,
             input_bindings={k: f"inputs[{k!r}]" for k in entry.inputs},
             output_var="out_sample_node",
@@ -265,8 +269,96 @@ def _check_node_contracts(
                 ContractViolation(entry.node, "codegen", "Rendered template is empty.")
             )
         else:
-            compile(rendered, str(tpl_path), "exec")
-            checks["codegen"] = True
+            tree = ast.parse(rendered, filename=str(tpl_path))
+            non_trivial = [
+                stmt
+                for stmt in tree.body
+                if not isinstance(stmt, ast.Pass)
+                and not (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and (stmt.value.value is Ellipsis or isinstance(stmt.value.value, str))
+                )
+            ]
+            if not non_trivial:
+                violations.append(
+                    ContractViolation(
+                        entry.node,
+                        "codegen",
+                        "Codegen template contains only pass/stub statements.",
+                    )
+                )
+            else:
+                code_obj = compile(tree, str(tpl_path), "exec")
+                gw_calls: list[dict[str, Any]] = []
+
+                def _exec_tpl(tpl_inputs: dict[str, Any], marker: str) -> dict[str, Any]:
+                    def _stub_gateway(**kw: Any) -> dict[str, Any]:
+                        gw_calls.append(kw)
+                        return {
+                            "id": f"resp-{marker}",
+                            "model": kw["request"]["model"],
+                            "message": {"role": "assistant", "content": f"reply-{marker}"},
+                            "finish_reasons": ["stop"],
+                            "usage": {"input_tokens": 10, "output_tokens": 2},
+                        }
+
+                    ns: dict[str, Any] = {
+                        "inputs": tpl_inputs,
+                        "json": _json,
+                        "turn": 1,
+                        "call_gateway": _stub_gateway,
+                    }
+                    exec(code_obj, ns)
+                    if "out_sample_node" not in ns or not isinstance(ns["out_sample_node"], dict):
+                        raise ValueError("Template did not assign dict to output_var.")
+                    return dict(ns["out_sample_node"])
+
+                out1 = _exec_tpl(inputs, "A")
+                if not set(entry.outputs.keys()).issubset(out1.keys()):
+                    violations.append(
+                        ContractViolation(
+                            entry.node,
+                            "codegen",
+                            f"Template output missing declared ports: expected {sorted(entry.outputs)}.",
+                        )
+                    )
+                elif entry.capability == "model.chat" and not gw_calls:
+                    violations.append(
+                        ContractViolation(
+                            entry.node,
+                            "codegen",
+                            "model.chat template did not invoke call_gateway.",
+                        )
+                    )
+                else:
+                    varied = dict(inputs)
+                    changed_any = False
+                    for pname, pval in inputs.items():
+                        ptype = entry.inputs[pname]["type"]
+                        if ptype == "Text" and isinstance(pval, str):
+                            varied[pname] = pval + " [variant-B]"
+                            changed_any = True
+                        elif ptype == "MessageList" and isinstance(pval, list):
+                            varied[pname] = [*pval, {"role": "user", "content": "variant-B"}]
+                            changed_any = True
+                        elif ptype == "Message" and isinstance(pval, dict):
+                            if config.get("mode") == "json":
+                                varied[pname] = {**pval, "content": '{"answer": "variant-B"}'}
+                            else:
+                                varied[pname] = {**pval, "content": "variant-B"}
+                            changed_any = True
+                    out2 = _exec_tpl(varied, "B")
+                    if changed_any and out1 == out2:
+                        violations.append(
+                            ContractViolation(
+                                entry.node,
+                                "codegen",
+                                "Codegen template output did not change when input changed (possible hardcoded stub).",
+                            )
+                        )
+                    else:
+                        checks["codegen"] = True
     except Exception as exc:
         violations.append(ContractViolation(entry.node, "codegen", f"Codegen failed: {exc}"))
 

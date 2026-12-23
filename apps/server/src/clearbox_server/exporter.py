@@ -3,24 +3,43 @@
 from __future__ import annotations
 
 import json
-import shutil
+import re
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
+from clearbox_canonical_types import redact_value
 from clearbox_plugin_sdk import load_plugin_manifest
 from clearbox_server.compiler import ExecutionPlan
 from clearbox_server.worker_manager import resolve_native_plugin_dir
 
 
-def _render_input_expr(source_kind: str, source_ref: str) -> str:
+def build_var_id_map(node_ids: tuple[str, ...]) -> dict[str, str]:
+    """Build deterministic, collision-free Python identifier suffixes for arbitrary IR node IDs."""
+    mapping: dict[str, str] = {}
+    used: set[str] = set()
+    for nid in node_ids:
+        base = re.sub(r"[^A-Za-z0-9_]", "_", nid)
+        if not base or base[0].isdigit():
+            base = f"n_{base}"
+        candidate = base
+        counter = 1
+        while candidate in used:
+            candidate = f"{base}_{counter}"
+            counter += 1
+        used.add(candidate)
+        mapping[nid] = candidate
+    return mapping
+
+
+def _render_input_expr(source_kind: str, source_ref: str, var_map: dict[str, str]) -> str:
     if source_kind == "input":
         return f"inputs[{source_ref!r}]"
     if source_kind == "state":
         return f"session_state.get({source_ref!r}, [])"
     if source_kind == "node":
         owner, port = source_ref.split(".", 1)
-        return f"out_{owner}[{port!r}]"
+        return f"out_{var_map[owner]}[{port!r}]"
     raise ValueError(f"Unknown binding source_kind: {source_kind!r}")
 
 
@@ -30,6 +49,7 @@ def export_minimal_python(
     recording_path: Path,
     output_dir: Path,
     plugin_dir: Path | None = None,
+    secret_literals: tuple[str, ...] = (),
 ) -> Path:
     """Export a self-contained Python replay project with ZERO Clearbox imports."""
     pdir = plugin_dir or resolve_native_plugin_dir()
@@ -38,6 +58,7 @@ def export_minimal_python(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     resource_map = plan.resolved_model_map()
+    var_map = build_var_id_map(tuple(n.id for n in plan.nodes))
 
     node_snippets: list[str] = []
     for node in plan.nodes:
@@ -57,13 +78,16 @@ def export_minimal_python(
         )
         template = env.get_template(tpl_path.name)
         input_bindings = {
-            b.port: _render_input_expr(b.source_kind, b.source_ref) for b in node.input_bindings
+            b.port: _render_input_expr(b.source_kind, b.source_ref, var_map)
+            for b in node.input_bindings
         }
+        vid = var_map[node.id]
         snippet = template.render(
             node_id=node.id,
-            config=node.config,
+            var_id=vid,
+            config=redact_value(node.config, extra_literals=secret_literals),
             input_bindings=input_bindings,
-            output_var=f"out_{node.id}",
+            output_var=f"out_{vid}",
             read_bindings=node.read_bindings,
             resource_map=resource_map,
         )
@@ -72,8 +96,9 @@ def export_minimal_python(
     output_entries = []
     for out_key, out_ref in plan.output_bindings.items():
         owner, port = out_ref.split(".", 1)
-        output_entries.append(f"{out_key!r}: out_{owner}[{port!r}]")
+        output_entries.append(f"{out_key!r}: out_{var_map[owner]}[{port!r}]")
     output_lines = [f"    outputs = {{ {', '.join(output_entries)} }}"]
+
     commit_lines: list[str] = []
     for commit in plan.commits:
         commit_lines.append(
@@ -83,14 +108,16 @@ def export_minimal_python(
             commit_lines.append(f"    _items = list(new_state.get({commit.target_state!r}, []))")
             for src in commit.sources:
                 owner, port = src.split(".", 1)
-                commit_lines.append(f"    _val = out_{owner}[{port!r}]")
+                commit_lines.append(f"    _val = out_{var_map[owner]}[{port!r}]")
                 commit_lines.append(
                     "    _items.extend(_val) if isinstance(_val, list) else _items.append(_val)"
                 )
             commit_lines.append(f"    new_state[{commit.target_state!r}] = _items")
         else:
             owner, port = commit.sources[-1].split(".", 1)
-            commit_lines.append(f"    new_state[{commit.target_state!r}] = out_{owner}[{port!r}]")
+            commit_lines.append(
+                f"    new_state[{commit.target_state!r}] = out_{var_map[owner]}[{port!r}]"
+            )
 
     indented_nodes = "\n\n".join(
         "\n".join(f"    {line}" if line else "" for line in snippet.splitlines())
@@ -137,7 +164,7 @@ def run_once(
     turn: int = 1,
     branch: str | None = None,
 ) -> dict[str, Any]:
-    """Execute one turn of the exported Agent offline in replay mode."""
+    """Execute one turn of the exported Agent offline in strict replay mode."""
     captured_requests: list[dict[str, Any]] = []
 
     def call_gateway(
@@ -148,14 +175,42 @@ def run_once(
         call_index: int,
     ) -> dict[str, Any]:
         norm = _normalize(request)
-        captured_requests.append({{"logical_node": logical_node, "turn": turn, "call_index": call_index, "request": norm}})
+        captured_requests.append(
+            {{
+                "logical_node": logical_node,
+                "turn": turn,
+                "call_index": call_index,
+                "request": norm,
+            }}
+        )
+        entries = list(recording.get("entries", []))
+        if branch is not None:
+            available = sorted({{str(e.get("branch", "default")) for e in entries}})
+            if branch not in available:
+                raise RuntimeError(
+                    f"Replay miss: branch {{branch!r}} does not exist (available: {{available}})"
+                )
         candidates = [
             e
-            for e in recording["entries"]
+            for e in entries
             if e.get("logical_node") == logical_node
             and (branch is None or e.get("branch") == branch)
         ]
-        for entry in candidates:
+        if not candidates:
+            raise RuntimeError(
+                f"Replay miss: no entry for logical_node={{logical_node!r}}, branch={{branch!r}}"
+            )
+        turn_cands = [e for e in candidates if e.get("turn") == turn]
+        if not turn_cands:
+            raise RuntimeError(
+                f"Replay miss: no entry for logical_node={{logical_node!r}}, turn={{turn}}"
+            )
+        idx_cands = [e for e in turn_cands if e.get("call_index") == call_index]
+        if not idx_cands:
+            raise RuntimeError(
+                f"Replay miss: no entry for logical_node={{logical_node!r}}, call_index={{call_index}}"
+            )
+        for entry in idx_cands:
             if _normalize(entry["request"]) == norm:
                 return dict(entry["response"])
         raise RuntimeError(f"Replay miss in standalone export for {{logical_node!r}}: {{norm}}")
@@ -203,11 +258,20 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
+    # Mandatory syntax validation before writing export success artifacts (FIX-07)
+    compile(main_py, str(output_dir / "main.py"), "exec")
+
+    sanitized_plan = redact_value(plan.to_dict(), extra_literals=secret_literals)
+    raw_recording = json.loads(recording_path.read_text(encoding="utf-8"))
+    sanitized_recording = redact_value(raw_recording, extra_literals=secret_literals)
+
     (output_dir / "main.py").write_text(main_py, encoding="utf-8")
     (output_dir / "plan.json").write_text(
-        json.dumps(plan.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(sanitized_plan, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    shutil.copy2(recording_path, output_dir / "recording.json")
+    (output_dir / "recording.json").write_text(
+        json.dumps(sanitized_recording, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     (output_dir / "requirements.txt").write_text(
         "# Stdlib-only standalone native export (zero Clearbox or third-party dependencies)\n",
         encoding="utf-8",

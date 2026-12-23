@@ -7,12 +7,18 @@ import heapq
 import json
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from jsonschema import Draft202012Validator
+
+from clearbox_plugin_sdk import load_plugin_manifest
+from clearbox_server.worker_manager import resolve_native_plugin_dir
 from clearbox_spec import (
     AgentIR,
     CapabilityPorts,
     IRValidationError,
+    ValidationIssue,
     ValidationResult,
     dump_agent_ir,
     load_schema,
@@ -137,10 +143,26 @@ def compute_plan_hash(ir: AgentIR) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _load_registered_node_schemas(
+    plugin_dirs: tuple[Path, ...] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load config_schema and metadata from installed plugin manifests without importing plugin code."""
+    schemas: dict[str, dict[str, Any]] = {}
+    dirs = plugin_dirs if plugin_dirs is not None else (resolve_native_plugin_dir(),)
+    for pdir in dirs:
+        if not (pdir / "plugin.yaml").exists():
+            continue
+        manifest = load_plugin_manifest(pdir, validate_contracts=False)
+        for entry in manifest.provides:
+            schemas[entry.node] = entry.config_schema
+    return schemas
+
+
 def compile_agent_ir(
     ir: AgentIR,
     *,
     capability_ports: dict[str, CapabilityPorts] | None = None,
+    registered_impls: dict[str, dict[str, Any]] | None = None,
 ) -> ExecutionPlan:
     """Validate and compile an AgentIR into a deterministic ExecutionPlan."""
     raw = dump_agent_ir(ir)
@@ -149,6 +171,42 @@ def compile_agent_ir(
     )
     if not validation.is_valid:
         raise IRValidationError(validation)
+
+    # Validate node impl existence & config against plugin config_schema (FIX-03)
+    impl_schemas = (
+        registered_impls if registered_impls is not None else _load_registered_node_schemas()
+    )
+    compile_issues: list[ValidationIssue] = []
+    for idx, node in enumerate(ir.nodes):
+        if node.impl not in impl_schemas:
+            compile_issues.append(
+                ValidationIssue(
+                    code="IR_UNKNOWN_IMPL",
+                    field_path=f"$.spec.nodes[{idx}].impl",
+                    message=f"Unknown node implementation {node.impl!r}.",
+                    suggestion=f"Use a registered implementation: {sorted(impl_schemas)}.",
+                    node_id=node.id,
+                )
+            )
+            continue
+        cfg_validator = Draft202012Validator(impl_schemas[node.impl])
+        for err in sorted(
+            cfg_validator.iter_errors(node.config), key=lambda e: list(e.absolute_path)
+        ):
+            sub_path = "".join(
+                f"[{p}]" if isinstance(p, int) else f".{p}" for p in err.absolute_path
+            )
+            compile_issues.append(
+                ValidationIssue(
+                    code="IR_INVALID_CONFIG",
+                    field_path=f"$.spec.nodes[{idx}].config{sub_path}",
+                    message=f"Invalid config for {node.id!r} ({node.impl}): {err.message}",
+                    suggestion="Update node config to satisfy the plugin config_schema.",
+                    node_id=node.id,
+                )
+            )
+    if compile_issues:
+        raise IRValidationError(ValidationResult(issues=tuple(compile_issues)))
 
     node_ids = sorted(n.id for n in ir.nodes)
     node_id_set = set(node_ids)

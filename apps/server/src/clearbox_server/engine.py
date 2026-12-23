@@ -18,11 +18,13 @@ from clearbox_canonical_types import (
     TRACE_SCHEMA_VERSION,
     redact_text,
     redact_value,
+    serialize_canonical,
+    validate_gen_ai_event,
 )
 from clearbox_server.compiler import ExecutionPlan, PlannedNode
 from clearbox_server.gateway import GatewayError, ModelGateway
 from clearbox_server.state import LocalDatabase, SessionSnapshot, SessionVersionConflictError
-from clearbox_server.worker_manager import WorkerCrashedError, WorkerManager
+from clearbox_server.worker_manager import WorkerCrashedError, WorkerManager, WorkerTimeoutError
 
 
 class Clock(Protocol):
@@ -134,17 +136,33 @@ class OrchestratorEngine:
         start_ms = self.clock.now_ms()
 
         attempt = 1
+        retry_snapshot: SessionSnapshot | None = None
+        effective_inputs = dict(inputs)
         if retry_of_run_id:
             prev = self.db.get_run(retry_of_run_id)
-            if prev is not None:
-                attempt = int(prev["attempt"]) + 1
+            if prev is None:
+                raise ValueError(f"retry_of_run_id {retry_of_run_id!r} not found.")
+            attempt = int(prev["attempt"]) + 1
+            retry_snapshot = SessionSnapshot(
+                project_id=str(prev["project_id"]),
+                session_id=str(prev["session_id"]),
+                version=int(prev["initial_session_version"]),
+                data=dict(prev.get("initial_state") or {}),
+            )
+            if not effective_inputs:
+                effective_inputs = dict(prev.get("inputs") or {})
 
         initial_defaults = {
             k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "session"
         }
-        snapshot = override_initial_snapshot or self.db.get_session(
-            project_id, session_id, initial_defaults=initial_defaults
+        snapshot = (
+            override_initial_snapshot
+            or retry_snapshot
+            or self.db.get_session(project_id, session_id, initial_defaults=initial_defaults)
         )
+        # Derive deterministic logical turn number for replay matching (FIX-02).
+        logical_turn = snapshot.version + 1
+        run_provenance: list[dict[str, Any]] = []
         run_state: dict[str, Any] = {
             k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "run"
         }
@@ -159,10 +177,12 @@ class OrchestratorEngine:
             plan_hash=plan.plan_hash,
             model_mode=gateway.mode,
             initial_session_version=snapshot.version,
-            inputs=inputs,
+            initial_state=snapshot.data,
+            inputs=effective_inputs,
             attempt=attempt,
             retry_of_run_id=retry_of_run_id,
         )
+        inputs = effective_inputs
         self.db.mark_run_running(run_id)
 
         def emit(
@@ -345,6 +365,8 @@ class OrchestratorEngine:
                 def handle_reverse(method: str, params: dict[str, Any]) -> Any:
                     nonlocal steps_used, last_gateway_error
                     if method == "trace/emit":
+                        if params.get("event_type") == "provenance.recorded":
+                            run_provenance.extend(list(params.get("clearbox.source_map") or []))
                         emit(
                             execution_id=f"exec-{run_id}-ev-{uuid.uuid4().hex[:6]}",
                             parent_execution_id=current_node_exec_id,
@@ -356,10 +378,17 @@ class OrchestratorEngine:
                     if method == "gateway/chat":
                         guard_inner = _check_guards()
                         if guard_inner is not None:
-                            raise GatewayError(guard_inner[1]["message"], error_type=guard_inner[0])
+                            last_gateway_error = GatewayError(
+                                guard_inner[1]["message"], error_type=guard_inner[0]
+                            )
+                            raise last_gateway_error
                         steps_used += 1
                         call_exec_id = f"exec-{run_id}-llm-{uuid.uuid4().hex[:8]}"
                         call_start_ms = self.clock.now_ms()
+                        chat_params = dict(params)
+                        chat_params["turn"] = logical_turn
+                        if not chat_params.get("provenance") and run_provenance:
+                            chat_params["provenance"] = list(run_provenance)
                         emit(
                             execution_id=call_exec_id,
                             parent_execution_id=current_node_exec_id,
@@ -371,12 +400,18 @@ class OrchestratorEngine:
                                 "clearbox.model_mode": gateway.mode,
                                 "gen_ai.operation.name": "chat",
                                 "gen_ai.request.model": str(
-                                    (params.get("request") or {}).get("model", "")
+                                    (chat_params.get("request") or {}).get("model", "")
                                 ),
                             },
                         )
                         try:
-                            resp, otel_attrs = gateway.chat(params)
+                            resp, otel_attrs = gateway.chat(chat_params)
+                            schema_errs = validate_gen_ai_event(otel_attrs, is_error=False)
+                            if schema_errs:
+                                raise GatewayError(
+                                    f"Trace event failed OTel GenAI validation: {schema_errs}",
+                                    error_type="invalid_response",
+                                )
                         except GatewayError as exc:
                             last_gateway_error = exc
                             call_dur = max(0.0, self.clock.now_ms() - call_start_ms)
@@ -391,7 +426,7 @@ class OrchestratorEngine:
                                     "gen_ai.operation.name": "chat",
                                     "gen_ai.provider.name": "clearbox.replay",
                                     "gen_ai.request.model": str(
-                                        (params.get("request") or {}).get("model", "")
+                                        (chat_params.get("request") or {}).get("model", "")
                                     ),
                                     "clearbox.model_mode": gateway.mode,
                                     "clearbox.outbound_called": False,
@@ -415,6 +450,7 @@ class OrchestratorEngine:
 
                 return handle_reverse
 
+            remaining_s = max(0.05, (timeout_ms - (self.clock.now_ms() - start_ms)) / 1000.0)
             try:
                 worker = self.workers.get(plugin_id)
                 rpc_result = worker.execute_node(
@@ -426,7 +462,27 @@ class OrchestratorEngine:
                     inputs=node_inputs,
                     config=effective_config,
                     reverse_handler=make_reverse_handler(node, node_exec_id),
+                    timeout_s=remaining_s,
                 )
+            except WorkerTimeoutError as exc:
+                node_dur = max(0.0, self.clock.now_ms() - node_start_ms)
+                err_payload = {
+                    "error_type": "timed_out",
+                    "node_id": node.id,
+                    "plugin_id": plugin_id,
+                    "message": redact_text(str(exc), extra_literals=self.secret_literals),
+                    "suggestion": "Restart the plugin worker or increase timeout_ms.",
+                }
+                emit(
+                    execution_id=node_exec_id,
+                    parent_execution_id=root_exec_id,
+                    event_type="node.finished",
+                    status="timed_out",
+                    node_id=node.id,
+                    duration_ms=node_dur,
+                    payload={ERROR_TYPE: "timed_out", "error": err_payload},
+                )
+                return finalize_non_success("timed_out", err_payload)
             except WorkerCrashedError as exc:
                 node_dur = max(0.0, self.clock.now_ms() - node_start_ms)
                 err_payload = {
@@ -539,10 +595,26 @@ class OrchestratorEngine:
             else:
                 new_session_state[commit.target_state] = values_to_apply[-1]
 
+        # Re-validate committed session state types before atomic commit (FIX-03).
+        for state_key, state_val in new_session_state.items():
+            state_spec = plan.state.get(state_key)
+            if state_spec is not None and state_spec.get("scope") == "session":
+                try:
+                    serialize_canonical(str(state_spec["type"]), state_val)
+                except Exception as exc:
+                    return finalize_non_success(
+                        "failed",
+                        {
+                            "error_type": "invalid_state_commit",
+                            "message": f"Final value for state {state_key!r} ({state_spec['type']}) is invalid: {exc}",
+                            "suggestion": "Fix node output types or commit mappings.",
+                        },
+                    )
+
         if before_commit_hook is not None:
             before_commit_hook()
 
-        # Final cancellation check right before atomic commit
+        # Final cancellation & deadline check right before atomic commit (FIX-01).
         if cancel_event is not None and cancel_event.is_set():
             return finalize_non_success(
                 "cancelled",
@@ -550,6 +622,19 @@ class OrchestratorEngine:
                     "error_type": "cancelled",
                     "message": "Run cancelled before session commit.",
                     "suggestion": "Retry when ready.",
+                },
+            )
+        elapsed_before_commit = self.clock.now_ms() - start_ms
+        if elapsed_before_commit >= timeout_ms:
+            return finalize_non_success(
+                "timed_out",
+                {
+                    "error_type": "timed_out",
+                    "message": (
+                        f"Run exceeded timeout_ms={timeout_ms} before session commit "
+                        f"(elapsed={elapsed_before_commit:.1f}ms)."
+                    ),
+                    "suggestion": "Increase spec.limits.timeout_ms.",
                 },
             )
 

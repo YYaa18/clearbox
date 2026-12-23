@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -14,6 +16,17 @@ from pathlib import Path
 from typing import Any
 
 from clearbox_server.gateway import GatewayError
+
+
+class WorkerTimeoutError(TimeoutError):
+    """Raised when a plugin Worker fails to respond within the remaining timeout."""
+
+    def __init__(self, plugin_id: str, timeout_s: float) -> None:
+        self.plugin_id = plugin_id
+        self.timeout_s = timeout_s
+        super().__init__(
+            f"Worker {plugin_id!r} timed out waiting for RPC response after {timeout_s:.3f}s."
+        )
 
 
 class WorkerCrashedError(RuntimeError):
@@ -113,6 +126,18 @@ class PluginWorkerProcess:
         self._next_id = 1
         self._stderr_lines: list[str] = []
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._stdout_thread: threading.Thread | None = None
+
+    def _drain_stdout(self, proc: subprocess.Popen[str], out_q: queue.Queue[str | None]) -> None:
+        if proc.stdout is None:
+            out_q.put(None)
+            return
+        try:
+            for line in proc.stdout:
+                out_q.put(line)
+        finally:
+            out_q.put(None)
 
     def _drain_stderr(self, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
@@ -130,6 +155,7 @@ class PluginWorkerProcess:
             if self.is_alive():
                 return self._build_info()
             self._stderr_lines.clear()
+            self._stdout_queue = queue.Queue()
             env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
             env["PYTHONUNBUFFERED"] = "1"
             self._proc = subprocess.Popen(
@@ -146,7 +172,13 @@ class PluginWorkerProcess:
                 target=self._drain_stderr, args=(self._proc,), daemon=True
             )
             self._stderr_thread.start()
-            self._handshake = self._call_locked("clearbox/handshake", {})
+            self._stdout_thread = threading.Thread(
+                target=self._drain_stdout,
+                args=(self._proc, self._stdout_queue),
+                daemon=True,
+            )
+            self._stdout_thread.start()
+            self._handshake = self._call_locked("clearbox/handshake", {}, timeout_s=10.0)
             return self._build_info()
 
     def restart(self) -> WorkerInfo:
@@ -216,6 +248,7 @@ class PluginWorkerProcess:
         params: dict[str, Any],
         *,
         reverse_handler: Callable[[str, dict[str, Any]], Any] | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         if self._proc is None or self._proc.poll() is not None:
             code = self._proc.poll() if self._proc is not None else None
@@ -224,11 +257,26 @@ class PluginWorkerProcess:
 
         req_id = self._next_id
         self._next_id += 1
+        deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
         self._send_locked({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
 
         while True:
-            raw_line = self._proc.stdout.readline()
-            if not raw_line:
+            wait_s: float | None = None
+            if deadline is not None:
+                wait_s = deadline - time.monotonic()
+                if wait_s <= 0:
+                    self._proc.kill()
+                    self._proc.wait(timeout=1.0)
+                    raise WorkerTimeoutError(self.plugin_id, timeout_s or 0.0)
+            try:
+                raw_line = self._stdout_queue.get(timeout=wait_s)
+            except queue.Empty as exc:
+                self._proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._proc.wait(timeout=1.0)
+                raise WorkerTimeoutError(self.plugin_id, timeout_s or 0.0) from exc
+
+            if raw_line is None:
                 rc = self._proc.poll()
                 if rc is None:
                     try:
@@ -282,14 +330,14 @@ class PluginWorkerProcess:
                     )
                 return msg.get("result")
 
-    def noop(self, payload: str) -> tuple[str, float, float]:
+    def noop(self, payload: str, *, timeout_s: float | None = None) -> tuple[str, float, float]:
         """Execute fixed noop echo for NFR-05 benchmark.
 
         Returns ``(payload, total_ms, worker_duration_ms)``.
         """
         with self._lock:
             t0 = time.perf_counter_ns()
-            result = self._call_locked("clearbox/noop", {"payload": payload})
+            result = self._call_locked("clearbox/noop", {"payload": payload}, timeout_s=timeout_s)
             total_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
             worker_ms = float(result.get("worker_duration_ms", 0.0))
             return str(result.get("payload", "")), total_ms, worker_ms
@@ -305,6 +353,7 @@ class PluginWorkerProcess:
         inputs: dict[str, Any],
         config: dict[str, Any],
         reverse_handler: Callable[[str, dict[str, Any]], Any],
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             return dict(
@@ -320,6 +369,7 @@ class PluginWorkerProcess:
                         "config": config,
                     },
                     reverse_handler=reverse_handler,
+                    timeout_s=timeout_s,
                 )
             )
 

@@ -1,22 +1,22 @@
 # Node: {{ node_id }} (prompt.template / native/template)
-_system_{{ node_id }} = {{ config.get("system", "") | tojson }}
-_history_{{ node_id }} = {{ input_bindings.get("history", "[]") }} or []
-_question_{{ node_id }} = {{ input_bindings.get("question", '""') }}
-_messages_{{ node_id }} = []
-if _system_{{ node_id }}:
-    _messages_{{ node_id }}.append({"role": "system", "content": _system_{{ node_id }}})
-for _msg in _history_{{ node_id }}:
-    _messages_{{ node_id }}.append(dict(_msg))
-_current_user_{{ node_id }} = {
+_system_{{ var_id }} = {{ config.get("system", "") | tojson }}
+_history_{{ var_id }} = {{ input_bindings.get("history", "[]") }} or []
+_question_{{ var_id }} = {{ input_bindings.get("question", '""') }}
+_messages_{{ var_id }} = []
+if _system_{{ var_id }}:
+    _messages_{{ var_id }}.append({"role": "system", "content": _system_{{ var_id }}})
+for _msg in _history_{{ var_id }}:
+    _messages_{{ var_id }}.append(dict(_msg))
+_current_user_{{ var_id }} = {
     "role": "user",
-    "content": _question_{{ node_id }},
+    "content": _question_{{ var_id }},
     "tool_calls": [],
     "tool_call_id": None,
     "name": None,
     "metadata": {},
 }
-_messages_{{ node_id }}.append(dict(_current_user_{{ node_id }}))
+_messages_{{ var_id }}.append(dict(_current_user_{{ var_id }}))
 {{ output_var }} = {
-    "messages": _messages_{{ node_id }},
-    "current_user": _current_user_{{ node_id }},
+    "messages": _messages_{{ var_id }},
+    "current_user": _current_user_{{ var_id }},
 }

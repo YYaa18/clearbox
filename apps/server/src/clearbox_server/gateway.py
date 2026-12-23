@@ -133,9 +133,29 @@ class RecordingBook:
         logical_node: str,
         request: dict[str, Any],
         branch: str | None = None,
+        turn: int | None = None,
+        call_index: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Match full normalized business request against recording entries."""
+        """Match full normalized business request strictly by node, branch, turn, and call_index.
+
+        Never falls back to another branch or turn.
+        """
         norm_req = normalize_business_request(request)
+        if branch is not None:
+            available = self.available_branches()
+            if branch not in available:
+                raise ReplayMissError(
+                    f"Recording branch {branch!r} does not exist "
+                    f"(available: {', '.join(available) or 'none'}).",
+                    first_diff={
+                        "path": "$.branch",
+                        "expected": available,
+                        "actual": branch,
+                        "reason": "unknown_branch",
+                    },
+                    available_branches=available,
+                )
+
         candidates = [
             e
             for e in self.entries
@@ -143,14 +163,50 @@ class RecordingBook:
             and (branch is None or e.get("branch") == branch)
         ]
         if not candidates:
-            # Fall back to comparing against all entries for a helpful first-diff diagnostic
-            candidates = list(self.entries)
-        if not candidates:
             raise ReplayMissError(
-                f"No recording entries available for logical node {logical_node!r}.",
-                first_diff={"path": "$", "expected": "<entry>", "actual": "<empty>"},
+                f"No recording entries match logical_node={logical_node!r}, branch={branch!r}.",
+                first_diff={
+                    "path": "$.logical_node",
+                    "expected": logical_node,
+                    "actual": "<none>",
+                    "reason": "missing_entry",
+                },
                 available_branches=self.available_branches(),
             )
+
+        if turn is not None:
+            turn_candidates = [e for e in candidates if e.get("turn") == turn]
+            if not turn_candidates:
+                avail_turns = sorted({str(e.get("turn")) for e in candidates})
+                raise ReplayMissError(
+                    f"Replay miss for node {logical_node!r}: no entry for turn={turn} "
+                    f"(available turns: {avail_turns}).",
+                    first_diff={
+                        "path": "$.turn",
+                        "expected": avail_turns,
+                        "actual": turn,
+                        "reason": "turn_mismatch",
+                    },
+                    available_branches=self.available_branches(),
+                )
+            candidates = turn_candidates
+
+        if call_index is not None:
+            idx_candidates = [e for e in candidates if e.get("call_index") == call_index]
+            if not idx_candidates:
+                avail_idx = sorted({str(e.get("call_index")) for e in candidates})
+                raise ReplayMissError(
+                    f"Replay miss for node {logical_node!r}: no entry for call_index={call_index} "
+                    f"(available call_index: {avail_idx}).",
+                    first_diff={
+                        "path": "$.call_index",
+                        "expected": avail_idx,
+                        "actual": call_index,
+                        "reason": "call_index_mismatch",
+                    },
+                    available_branches=self.available_branches(),
+                )
+            candidates = idx_candidates
 
         best_diff: list[dict[str, Any]] | None = None
         best_entry_id: str | None = None
@@ -263,8 +319,11 @@ class ModelGateway:
             )
         if self.fault_injection == "invalid_response":
             base_attrs[ERROR_TYPE] = "invalid_response"
-            # Return malformed payload lacking 'message' so callers must fail honestly.
-            return {"bad_payload": True}, {**base_attrs, ERROR_TYPE: "invalid_response"}
+            raise GatewayError(
+                "Injected invalid model response (malformed payload missing valid 'message').",
+                error_type="invalid_response",
+                suggestion="Inspect model provider response schema or recording entry.",
+            )
 
         if self.recording is None:
             raise GatewayError(
@@ -273,17 +332,34 @@ class ModelGateway:
                 suggestion="Provide --recording <path/to/recording.json>.",
             )
 
+        req_turn = payload.get("turn")
+        req_call_index = payload.get("call_index")
         try:
             entry, _ = self.recording.match(
                 logical_node=logical_node,
                 request=raw_req,
                 branch=self.branch,
+                turn=int(req_turn) if req_turn is not None else None,
+                call_index=int(req_call_index) if req_call_index is not None else None,
             )
         except ReplayMissError:
             base_attrs[ERROR_TYPE] = "replay_miss"
             raise
 
         resp = dict(entry.get("response") or {})
+        # Validate response payload strictly BEFORE declaring success (FIX-04).
+        msg_obj = resp.get("message")
+        if (
+            not isinstance(msg_obj, dict)
+            or msg_obj.get("role") not in {"assistant", "system", "user", "tool"}
+            or "content" not in msg_obj
+        ):
+            raise GatewayError(
+                "Invalid recorded/model response: missing valid 'message' object.",
+                error_type="invalid_response",
+                suggestion="Ensure recording response.message has valid role and content.",
+            )
+
         base_attrs[GEN_AI_RESPONSE_MODEL] = str(resp.get("model", norm_req.get("model", "")))
         if resp.get("id"):
             base_attrs[GEN_AI_RESPONSE_ID] = str(resp["id"])
@@ -291,9 +367,24 @@ class ModelGateway:
             base_attrs[GEN_AI_RESPONSE_FINISH_REASONS] = list(resp["finish_reasons"])
 
         usage = resp.get("usage")
+        if usage is not None and not isinstance(usage, dict):
+            raise GatewayError(
+                "Invalid model response usage: expected mapping.",
+                error_type="invalid_response",
+                suggestion="Fix usage object or omit it when unknown.",
+            )
         if isinstance(usage, dict) and ("input_tokens" in usage or "output_tokens" in usage):
             has_in = usage.get("input_tokens") is not None
             has_out = usage.get("output_tokens") is not None
+            for uk in ("input_tokens", "output_tokens"):
+                if uk in usage and usage[uk] is not None:
+                    val = usage[uk]
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                        raise GatewayError(
+                            f"Invalid usage field {uk}: expected non-negative int, got {val!r}.",
+                            error_type="invalid_response",
+                            suggestion="Ensure token counts are non-negative integers.",
+                        )
             if has_in:
                 base_attrs[GEN_AI_USAGE_INPUT_TOKENS] = int(usage["input_tokens"])
             if has_out:

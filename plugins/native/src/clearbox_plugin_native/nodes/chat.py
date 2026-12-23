@@ -64,14 +64,14 @@ def execute(
         ),
     ] = 0.0,
     max_tokens: Annotated[
-        int,
+        int | None,
         ConfigField(
-            description_zh="模型单次生成的最大 Token 上限。",
-            description_en="Maximum number of tokens the model may generate.",
-            default=1024,
+            description_zh="模型单次生成的最大 Token 上限；不填时使用供应方默认值且不写入请求体。",
+            description_en="Optional maximum tokens to generate; omitted from request when unset.",
+            default=None,
             minimum=1,
         ),
-    ] = 1024,
+    ] = None,
     ctx: NodeContext | None = None,
 ) -> dict[str, Any]:
     """Send normalized messages through the model gateway reverse RPC."""
@@ -89,7 +89,7 @@ def execute(
         messages=wire_messages,
         temperature=float(temperature),
         tools=[],
-        max_tokens=None,
+        max_tokens=int(max_tokens) if max_tokens is not None else None,
     )
     reply_raw = response.get("message")
     if not isinstance(reply_raw, dict):
