@@ -118,8 +118,7 @@ provides:
         max_tokens:
           type: integer
           minimum: 1
-          default: 1024
-          description: 模型单次生成的最大 Token 上限。
+          description: 可选：模型单次生成的最大 Token 上限。未指定时不写入请求体，使用供应方默认值。
       required:
         - model
       additionalProperties: false

@@ -18,6 +18,12 @@
 | 保留名 `$input`/`$output` 冲突 | `fixtures/f01/agent.clearbox.yaml` | `test_semantic_edge_cases_reserved_names_and_state_rules` | `IR_RESERVED_NAME_CONFLICT` |
 | 资源引用必须声明 | `fixtures/f01/agent.clearbox.yaml` | `test_semantic_edge_cases_reserved_names_and_state_rules` | `IR_UNKNOWN_RESOURCE` |
 | 普通边禁止成环 | `fixtures/f01/agent.clearbox.yaml` | `fixtures/f02/self_cycle.clearbox.yaml` | `IR_CYCLE_DETECTED` / `$.spec.edges[4]` |
-| 有界循环 `max_iterations` 正整数 | — | `fixtures/f02/loop_{missing,zero,negative,non_int}_limit.clearbox.yaml` | `IR_INVALID_LOOP_LIMIT` |
+| 有界循环 `max_iterations` 正整数 | `test_r3_3_7_extra_schema_constraints`（`max_iterations: 2`） | `fixtures/f02/loop_{missing,zero,negative,non_int}_limit.clearbox.yaml` | `IR_INVALID_LOOP_LIMIT` |
+| 顶层必填 `kind: Agent` | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_7_extra_schema_constraints`（缺失 `kind`） | `IR_SCHEMA_ERROR` / `$` |
+| 顶层禁止额外字段（`additionalProperties: false`） | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_7_extra_schema_constraints`（`unexpected: true`） | `IR_SCHEMA_ERROR` / `$` |
+| 节点 ID 模式约束（`^[A-Za-z0-9_-]+$`） | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_7_extra_schema_constraints`（`"bad node!"`） | `IR_SCHEMA_ERROR` / `$.spec.nodes[0].id` |
 | 编译阶段校验 `impl` 存在性 | `fixtures/f01/agent.clearbox.yaml` | `test_fix03_read_and_edge_conflict_and_state_initial_type` | `IR_UNKNOWN_IMPL` / `$.spec.nodes[2].impl` |
+| 编译阶段校验 `capability` 存在性 | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_UNKNOWN_CAPABILITY` / `$.spec.nodes[0].capability` |
+| 编译阶段校验 `capability` 与 `impl` 匹配 | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_CAPABILITY_IMPL_MISMATCH` / `$.spec.nodes[0].impl` |
 | 编译阶段校验插件 `config_schema` | `fixtures/f01/agent.clearbox.yaml` | `test_fix03_read_and_edge_conflict_and_state_initial_type` | `IR_INVALID_CONFIG` / `$.spec.nodes[2].config.temperature` |
+| `update=replace` 单源且类型精确匹配 | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_INVALID_COMMIT` / `IR_TYPE_MISMATCH` |
