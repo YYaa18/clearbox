@@ -1,6 +1,6 @@
 # apps/server：后端
 
-**职责**：图编译（Agent IR → 执行计划）、编排引擎（路由、循环、并行、检查点）、Worker 生命周期管理、模型网关（回放 / Ollama / OpenAI 兼容）、课程服务、追踪存储、代码导出、`clearbox` 命令行入口。
+**职责**：图编译（Agent IR → 执行计划）、编排引擎（路由、有界循环、预算、运行与会话状态）、Worker 生命周期管理、模型网关（回放 / Ollama / OpenAI 兼容）、课程服务、追踪存储、基于同一执行计划的代码导出、`clearbox` 命令行入口。
 
 **边界**
 - 不 import 任何 Agent 框架（ARCH-4），框架能力一律通过 Worker 调用

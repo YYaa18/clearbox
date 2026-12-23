@@ -11,4 +11,8 @@
 
 术语表在仓库根目录：[GLOSSARY.md](../GLOSSARY.md)。
 
+## 验收入口
+
+按[标准](acceptance/acceptance-criteria.md)和[固定样本](acceptance/fixtures.md)准备证据，用[检查表脚本](../scripts/README.md)生成到期条目，在[报告索引](acceptance/reports/README.md)登记结果。历史任务见[编号对照](acceptance/migration.md)。
+
 **变更规则**：`product/` 和 `acceptance/` 下的文档定义范围与验收口径，修改须经产品负责人同意，并在 PR 中说明对里程碑的影响。

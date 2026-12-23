@@ -1,27 +1,23 @@
-# 路线图
+# Clearbox 路线图
 
-节奏：**先教学（v0.x），再生产（v1.x）**。范围的权威定义见 [MVP 方案第 2 节](docs/product/mvp-plan.md#2-范围做什么--不做什么)，演进路线见[第 8 节](docs/product/mvp-plan.md#8-从教学到生产的演进路线)。
+当前为设计阶段。[MVP 计划第 2 节](docs/product/mvp-plan.md#2-范围做什么--不做什么)是范围依据。按[验收标准](docs/acceptance/acceptance-criteria.md)验 Tag，在[报告索引](docs/acceptance/reports/README.md)查看结论。阶段顺序与时间估算见[开发计划](docs/product/mvp-plan.md#7-六个里程碑和先后关系)。
 
-## 当前：v0.1 教学版 MVP
-
-| 里程碑 | 内容 | 验收用例 |
+| 阶段 | 首次交付的能力 | 验收重点 |
 |---|---|---|
-| M1 地基 | Agent IR Schema、规范类型、插件 SDK、原生插件雏形 | M1-01 ~ M1-06 |
-| M2 画布 | 拖拽、连线、类型着色、自动表单、运行 | M2-01 ~ M2-08 |
-| M3 透明 | 追踪时间线、Prompt 透视、X 光模式、成本 | M3-01 ~ M3-08 |
-| M4 多框架 | LangChain / LlamaIndex 插件、Worker 隔离、实现切换 | M4-01 ~ M4-06 |
-| M5 课程 | 课程引擎、录制回放、8 节课、积木模式 | M5-01 ~ M5-10 |
-| M6 代码与发布 | 代码视图、导出、安装包、文档 | M6-01 ~ M6-06 |
+| M1 可复现的运行 | Agent IR、原生 Worker、模型网关、录制、执行计划和最小代码样例 | M1-01～M1-10 |
+| M2 第一节课 | 基础画布、提示来源、编辑恢复、第一课 | M2-01～M2-13、EDU-01 |
+| M3 学会解释 Agent | 前五课、RAG、工具、ReAct、完整 Prompt 透视与追踪 | M3-01～M3-15、EDU-02 |
+| M4 独立运行 | 原生导出、代码视图、过程对照、规划和护栏 | M4-11～M4-16 |
+| M5 跨框架验证 | 三插件、资源迁移、混合导出、只读 MCP、真实模型 | M5-11～M5-22 |
+| M6 课程与发布 | 八课双语、独立导出、干净安装、真人验证 | M6-01～M6-13、EDU-03、REL |
 
-每个里程碑对应一个 GitHub Milestone，验收标准见 [acceptance-criteria.md](docs/acceptance/acceptance-criteria.md)。
+各阶段同时验收到期的架构与非功能要求。旧任务见[编号对照](docs/acceptance/migration.md)。
 
-## 之后
+## 后续方向
 
-- **v0.3 深度教学**：断点与时间回溯、框架对比实验台、LangGraph / CrewAI 插件
-- **v0.5 过渡**：专家模式、自定义代码节点、评估与测试集
-- **v1.0 生产**：发布为 API / MCP / A2A，Postgres 与容器化 Worker，权限、审批、密钥管理
-- **v1.x+**：云托管、团队协作、生产监控、插件市场
+- v0.3 深度教学。断点、时间回溯、框架对比实验台与更多框架。
+- v0.5 过渡。专家模式、自定义代码节点、评估与测试集。
+- v1.0 生产。API、MCP 或 A2A 发布，Postgres、容器化 Worker、权限与审批。
+- v1.x+ 托管与协作。账号、团队、生产监控、插件市场。
 
-## 不在 v0.1 范围内
-
-以下需求请开 Issue 并打上 `post-mvp` 标签，v0.1 期间不会合并：多人协作、专家模式、断点改状态与时间回溯、AI 教练、框架对比实验台、云部署与 API 发布、账号与权限、插件市场，以及 LangChain / LlamaIndex / 原生之外的框架插件。
+以上事项以及多人编辑、AI 教练、写入型 MCP 均不进入 v0.1，后续需求用 `post-mvp` 标记。

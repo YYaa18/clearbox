@@ -20,12 +20,12 @@ Clearbox 的回答是：**让复杂性按需可见**，而不是把它藏起来�
 
 ## 核心特性（规划中）
 
-- **能力优先，框架即插件**：拖的是"记忆""检索""推理"这样的能力，LangChain、LlamaIndex 只是可以一键切换的实现。
+- **能力优先，框架即插件**：拖的是"记忆""检索""推理"这样的能力，可在兼容的实现之间切换，参数差异和索引重建会提前说明。
 - **Prompt 透视**：把实际发给模型的 Prompt 按来源分段着色，一眼看清哪段是你写的、哪段是检索来的、哪段是框架偷偷加的。
 - **五层透明**：结构、数据、过程、代码、成本，全部可见。
 - **课程驱动**：8 节带引导的"解剖课"，从最简聊天到多步推理 Agent。
-- **零成本入门**：默认使用课程自带的录制回放，不需要 API Key；也支持 Ollama 本地模型和任何 OpenAI 兼容接口。
-- **随时导出**：画布可以导出为可独立运行的 Python 项目，不锁定用户。
+- **零成本入门**：默认使用课程自带的录制回放，不需要 API Key；也支持 Ollama 本地模型和通过能力检查的 OpenAI 兼容接口。
+- **独立导出**：将具备完整模板与资源的画布导出为可独立运行的 Python 项目，核对请求、工具和最终结果。
 
 ## 计划中的使用方式
 
@@ -42,6 +42,7 @@ clearbox up      # 在浏览器中打开 http://127.0.0.1:端口
 | [docs/product/mvp-plan.md](docs/product/mvp-plan.md) | 教学版 MVP 范围、架构、里程碑 |
 | [docs/acceptance/acceptance-criteria.md](docs/acceptance/acceptance-criteria.md) | MVP 验收标准 |
 | [docs/adr/](docs/adr/) | 架构决策记录 |
+| [验收样本](docs/acceptance/fixtures.md) | 固定实验、失败对照与过程比对 |
 | [GLOSSARY.md](GLOSSARY.md) | 术语表 |
 
 ## 参与贡献

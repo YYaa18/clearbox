@@ -17,3 +17,14 @@
 - 可选：`状态`（提议 / 已接受 / 已废弃 / 被 ADR-NNNN 取代）、`考虑过的选项`、`后果`。只在确实有价值时添加
 
 推翻旧决策时，新增一份 ADR，并把旧 ADR 的状态改为"被 ADR-NNNN 取代"，不要删除旧文件。
+
+## 已接受的决策
+
+1. [能力与实现分离](0001-capability-implementation-separation.md)
+2. [平台编排和 Worker 隔离](0002-own-orchestrator-isolated-workers.md)
+3. [本地优先的 Web 形态](0003-local-first-web.md)
+4. [代码与课程许可](0004-licensing.md)
+5. [Monorepo](0005-monorepo.md)
+6. [执行计划和状态提交](0006-execution-plan-and-state.md)
+7. [请求来源与精确回放](0007-request-replay.md)
+8. [独立项目导出](0008-portable-export.md)

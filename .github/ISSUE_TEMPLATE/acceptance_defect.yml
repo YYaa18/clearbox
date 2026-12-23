@@ -13,7 +13,7 @@ body:
     id: case
     attributes:
       label: 用例编号
-      description: 对应 docs/acceptance/acceptance-criteria.md 中的编号；架构约束填 ARCH-N，非功能指标填所属类别
+      description: 对应 docs/acceptance/acceptance-criteria.md 中的编号；架构约束填 ARCH-N，非功能指标填 NFR-NN，教学与发布填 EDU-NN 或 REL-NN
       placeholder: M3-08
     validations:
       required: true
@@ -44,4 +44,4 @@ body:
     id: evidence
     attributes:
       label: 证据
-      description: 截图、录屏、日志、抓包
+      description: 脱敏的截图、录屏、日志及请求差异。安全问题请按 SECURITY.md 私下报告

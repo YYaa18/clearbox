@@ -13,12 +13,12 @@ Building an agent is opaque for beginners: too many concepts, too many framework
 
 ## Planned features
 
-- **Capabilities first, frameworks as plugins** — drag "memory", "retrieval", or "reasoning"; LangChain and LlamaIndex are swappable implementations.
+- **Capabilities first, frameworks as plugins** — drag "memory", "retrieval", or "reasoning"; preview compatibility and resource changes before switching implementations.
 - **Prompt Lens** — see the exact prompt sent to the model, color-coded by where each part came from (your prompt, retrieved docs, memory, or text the framework injected).
 - **Five layers of transparency** — structure, data, execution, code, and cost.
 - **Guided lessons** — eight interactive "anatomy lessons", from a bare chat bot to a ReAct agent.
-- **Zero-cost start** — lessons ship with recorded model responses, so no API key is needed; Ollama and any OpenAI-compatible API are also supported.
-- **Export anytime** — turn any canvas into a standalone Python project. No lock-in.
+- **Zero-cost start** — lessons ship with recorded model responses, so no API key is needed; Ollama and supported OpenAI-compatible APIs are also supported.
+- **Standalone export** — export a supported graph with its resources and compare the Python project’s execution with the canvas.
 
 ## Planned usage
 

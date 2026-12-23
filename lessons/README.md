@@ -9,7 +9,9 @@ lessons/
 └── NN-<课程 id>/
     ├── lesson.yaml             # 课程定义：目标、前置课程、步骤
     ├── canvas.clearbox.yaml    # 起始画布（Agent IR）
-    ├── recordings/             # 录制的模型响应，供回放模式使用
+    ├── solution.clearbox.yaml   # 完成画布，供独立复跑与导出
+    ├── locales/                 # 中英文案与实验数据引用
+    ├── recordings/             # 清单、模型响应和不确定工具结果
     └── assets/                 # 课程用到的示例文档、图片
 ```
 
@@ -28,4 +30,4 @@ lessons/
 | `07-guardrails` | 护栏：怎么防止它乱说 |
 | `08-capstone` | 毕业项目：综合 Agent + 导出代码 |
 
-**里程碑**：M5
+**里程碑**：M2 第 1 课 · M3 第 2～5 课与校验命令 · M6 第 6～8 课、双语全量回归。每课提供预测、动手、观察、解释和独立任务。见[验收样本](../docs/acceptance/fixtures.md)。
