@@ -1,0 +1,29 @@
+{
+  "inputs": {
+    "native/buffer": {
+      "history": [{"role": "user", "content": "你好"}]
+    },
+    "native/template": {
+      "question": "我叫什么？",
+      "history": [
+        {"role": "user", "content": "我叫小明。"},
+        {"role": "assistant", "content": "记住了。"}
+      ]
+    },
+    "native/chat": {
+      "messages": [
+        {"role": "system", "content": "只根据对话回答。"},
+        {"role": "user", "content": "我叫小明。"}
+      ]
+    },
+    "native/output_parser": {
+      "message": {"role": "assistant", "content": "{\"answer\": \"小明\"}"}
+    }
+  },
+  "configs": {
+    "native/buffer": {},
+    "native/template": {"system": "只根据对话回答。"},
+    "native/chat": {"model": "lesson-chat-v1", "temperature": 0.0},
+    "native/output_parser": {"mode": "json"}
+  }
+}

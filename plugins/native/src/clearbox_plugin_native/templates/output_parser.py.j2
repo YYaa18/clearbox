@@ -1,0 +1,15 @@
+# Node: {{ node_id }} (prompt.output_parser / native/output_parser)
+_msg_{{ node_id }} = {{ input_bindings.get("message", "{}") }}
+_content_{{ node_id }} = _msg_{{ node_id }}.get("content", "")
+_text_{{ node_id }} = _content_{{ node_id }} if isinstance(_content_{{ node_id }}, str) else "".join(
+    b.get("text", "") for b in _content_{{ node_id }} if isinstance(b, dict) and b.get("type") == "text"
+)
+_mode_{{ node_id }} = {{ config.get("mode", "text") | tojson }}
+if _mode_{{ node_id }} == "json":
+    _data_{{ node_id }} = json.loads(_text_{{ node_id }})
+else:
+    _data_{{ node_id }} = {"text": _text_{{ node_id }}}
+{{ output_var }} = {
+    "text": _text_{{ node_id }},
+    "data": _data_{{ node_id }},
+}

@@ -31,7 +31,29 @@
 
 ## 开发环境
 
-M1 脚手架完成后补充。
+需要 Python 3.11 或 3.12 以及 [uv](https://docs.astral.sh/uv/)：
+
+```bash
+uv sync --all-packages --python 3.12
+(cd plugins/native && uv sync --python 3.12)
+```
+
+常用检查命令（与 CI 一致）：
+
+```bash
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync mypy
+uv run --no-sync python scripts/check_arch4.py
+uv run --no-sync python scripts/check_secrets.py
+uv run --no-sync pytest
+(cd plugins/native && uv run --no-sync pytest)
+uv run --no-sync clearbox plugin test
+uv run --no-sync python scripts/verify_m1_export.py
+python3 scripts/acceptance_checklist.py
+```
+
+完整命令见 [AGENTS.md](AGENTS.md#命令)。
 
 ## 许可
 

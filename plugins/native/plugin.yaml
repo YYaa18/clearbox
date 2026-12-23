@@ -1,0 +1,172 @@
+id: native
+version: 0.1.0
+runtime:
+  language: python
+  lock: uv.lock
+provides:
+  - node: native/buffer
+    capability: memory.buffer
+    display:
+      title:
+        zh: 对话缓冲记忆
+        en: Conversation Buffer Memory
+      beginner_desc:
+        zh: 读取当前会话里保存的历史消息，并原样传给提示模板，让模型“记得”前面说过的话。
+        en: Reads historical messages from the current session state and passes them to the prompt template so the model remembers earlier turns.
+    inputs:
+      history:
+        type: MessageList
+        required: false
+        description:
+          zh: 从会话状态读取的历史消息列表；新会话默认为空列表。
+          en: Historical messages read from session state; defaults to an empty list for a new session.
+    outputs:
+      history:
+        type: MessageList
+        description:
+          zh: 按原始顺序输出的对话历史消息列表。
+          en: Conversation history messages emitted in their original order.
+    config_schema:
+      type: object
+      properties: {}
+      additionalProperties: false
+    executor: clearbox_plugin_native.nodes.buffer:execute
+    converters: clearbox_plugin_native.converters.standard:CONVERTERS
+    trace_mapping: clearbox_plugin_native.traces.mappers:trace_buffer
+    codegen: src/clearbox_plugin_native/templates/buffer.py.j2
+
+  - node: native/template
+    capability: prompt.template
+    display:
+      title:
+        zh: 提示模板
+        en: Prompt Template
+      beginner_desc:
+        zh: 把系统提示、历史消息和本轮用户问题按顺序组装成发给模型的完整消息列表，并记录每段文字的来源。
+        en: Assembles the system prompt, history messages, and current user question in order into a model request while recording exact source provenance.
+    inputs:
+      question:
+        type: Text
+        required: true
+        description:
+          zh: 本轮用户输入的问题文本。
+          en: The user question text for the current turn.
+      history:
+        type: MessageList
+        required: false
+        description:
+          zh: 可选的历史对话消息列表。
+          en: Optional historical conversation messages.
+    outputs:
+      messages:
+        type: MessageList
+        description:
+          zh: 按系统提示、历史消息、本轮用户消息排序的完整消息列表。
+          en: Full ordered message list (system, history, current user).
+      current_user:
+        type: Message
+        description:
+          zh: 仅包含本轮用户提问的消息对象，用于成功后提交会话记忆。
+          en: Message object containing only the current user turn, used for atomic session commit.
+    config_schema:
+      type: object
+      properties:
+        system:
+          type: string
+          default: ""
+          description: 告诉模型应该遵守的系统指令。
+      additionalProperties: false
+    executor: clearbox_plugin_native.nodes.template:execute
+    converters: clearbox_plugin_native.converters.standard:CONVERTERS
+    trace_mapping: clearbox_plugin_native.traces.mappers:trace_template
+    codegen: src/clearbox_plugin_native/templates/template.py.j2
+
+  - node: native/chat
+    capability: model.chat
+    display:
+      title:
+        zh: 对话模型
+        en: Chat Model
+      beginner_desc:
+        zh: 将组装好的消息列表发送给模型网关，并返回助手的回复消息。回放模式下不会调用真实模型或联网。
+        en: Sends the assembled message list through the model gateway and returns the assistant reply. Replay mode makes zero outbound calls.
+    inputs:
+      messages:
+        type: MessageList
+        required: true
+        description:
+          zh: 即将发送给模型的完整有序消息列表。
+          en: Complete ordered list of messages to send to the model.
+    outputs:
+      reply:
+        type: Message
+        description:
+          zh: 模型返回的助手回复消息。
+          en: Assistant reply message returned by the model.
+    config_schema:
+      type: object
+      properties:
+        model:
+          type: string
+          description: 模型资源引用名或模型版本标识。
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 0
+          description: 控制输出随机性的采样温度，0 表示最确定。
+        max_tokens:
+          type: integer
+          minimum: 1
+          default: 1024
+          description: 模型单次生成的最大 Token 上限。
+      required:
+        - model
+      additionalProperties: false
+    executor: clearbox_plugin_native.nodes.chat:execute
+    converters: clearbox_plugin_native.converters.standard:CONVERTERS
+    trace_mapping: clearbox_plugin_native.traces.mappers:trace_chat
+    codegen: src/clearbox_plugin_native/templates/chat.py.j2
+
+  - node: native/output_parser
+    capability: prompt.output_parser
+    display:
+      title:
+        zh: 输出解析
+        en: Output Parser
+      beginner_desc:
+        zh: 从模型回复消息中提取纯文本，并在指定 JSON 模式时严格解析结构化数据，解析失败会诚实报错。
+        en: Extracts plain text from a model reply message and strictly parses JSON when requested, failing honestly on invalid JSON.
+    inputs:
+      message:
+        type: Message
+        required: true
+        description:
+          zh: 需要解析的模型回复消息。
+          en: Model reply message to parse.
+    outputs:
+      text:
+        type: Text
+        description:
+          zh: 提取后的纯文本内容。
+          en: Extracted plain text content.
+      data:
+        type: JSON
+        description:
+          zh: 解析后的结构化 JSON 对象；文本模式下返回包装文本对象。
+          en: Parsed structured JSON payload; in text mode wraps the extracted text.
+    config_schema:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum:
+            - text
+            - json
+          default: text
+          description: 解析模式：text 提取文本，json 严格按 JSON 解析。
+      additionalProperties: false
+    executor: clearbox_plugin_native.nodes.output_parser:execute
+    converters: clearbox_plugin_native.converters.standard:CONVERTERS
+    trace_mapping: clearbox_plugin_native.traces.mappers:trace_output_parser
+    codegen: src/clearbox_plugin_native/templates/output_parser.py.j2

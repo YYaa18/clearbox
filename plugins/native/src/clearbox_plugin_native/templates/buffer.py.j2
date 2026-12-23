@@ -1,0 +1,5 @@
+# Node: {{ node_id }} (memory.buffer / native/buffer)
+{% set history_expr = input_bindings.get("history", "[]") %}
+{{ output_var }} = {
+    "history": [dict(m) for m in ({{ history_expr }} or [])],
+}

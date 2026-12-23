@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clearbox-plugin-native"
+version = "0.1.0"
+description = "Clearbox native teaching plugin (stdlib-first, zero Agent frameworks)"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "clearbox-canonical-types",
+    "clearbox-plugin-sdk",
+    "PyYAML>=6.0.2,<7",
+    "Jinja2>=3.1.4,<4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-cov>=5.0,<8",
+    "ruff>=0.8,<1",
+]
+
+[tool.uv.sources]
+clearbox-canonical-types = { path = "../../packages/canonical-types", editable = true }
+clearbox-plugin-sdk = { path = "../../packages/plugin-sdk-py", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clearbox_plugin_native"]

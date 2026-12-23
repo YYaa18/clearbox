@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clearbox-canonical-types"
+version = "0.1.0"
+description = "Clearbox canonical data types, converter interfaces, OTel constants, and redaction"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "pydantic>=2.9,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clearbox_canonical_types"]

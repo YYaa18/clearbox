@@ -1,0 +1,386 @@
+"""SQLite-backed session state store and trace store with optimistic locking & atomic commits."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from clearbox_canonical_types import redact_value
+
+
+class SessionVersionConflictError(RuntimeError):
+    """Raised when committing a run whose expected session version no longer matches."""
+
+    def __init__(self, session_id: str, expected_version: int, actual_version: int) -> None:
+        self.session_id = session_id
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+        super().__init__(
+            f"Session version conflict for {session_id!r}: "
+            f"expected version {expected_version}, actual version {actual_version}."
+        )
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    project_id: str
+    session_id: str
+    version: int
+    data: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "session_id": self.session_id,
+            "version": self.version,
+            "data": dict(self.data),
+        }
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class LocalDatabase:
+    """Single SQLite database holding sessions, runs, and traces for local-first MVP."""
+
+    def __init__(self, db_path: Path | str, *, secret_literals: tuple[str, ...] = ()) -> None:
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._secret_literals = secret_literals
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    project_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    state_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, session_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    plan_hash TEXT NOT NULL,
+                    model_mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    initial_session_version INTEGER NOT NULL,
+                    final_session_version INTEGER,
+                    attempt INTEGER NOT NULL DEFAULT 1,
+                    retry_of_run_id TEXT,
+                    inputs_json TEXT NOT NULL,
+                    outputs_json TEXT,
+                    error_json TEXT,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    duration_ms REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS trace_events (
+                    run_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    execution_id TEXT NOT NULL,
+                    parent_execution_id TEXT,
+                    event_type TEXT NOT NULL,
+                    status TEXT,
+                    node_id TEXT,
+                    timestamp TEXT NOT NULL,
+                    duration_ms REAL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (run_id, seq)
+                );
+                """
+            )
+
+    def _redact(self, obj: Any) -> Any:
+        return redact_value(obj, extra_literals=self._secret_literals)
+
+    # --- Session operations ---
+
+    def get_session(
+        self,
+        project_id: str,
+        session_id: str,
+        initial_defaults: dict[str, Any] | None = None,
+    ) -> SessionSnapshot:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT version, state_json FROM sessions WHERE project_id = ? AND session_id = ?",
+                (project_id, session_id),
+            ).fetchone()
+            if row is None:
+                return SessionSnapshot(
+                    project_id=project_id,
+                    session_id=session_id,
+                    version=0,
+                    data=json.loads(json.dumps(initial_defaults or {})),
+                )
+            data = json.loads(row["state_json"])
+            return SessionSnapshot(
+                project_id=project_id,
+                session_id=session_id,
+                version=int(row["version"]),
+                data=data,
+            )
+
+    def create_run(
+        self,
+        *,
+        run_id: str,
+        project_id: str,
+        session_id: str,
+        plan_hash: str,
+        model_mode: str,
+        initial_session_version: int,
+        inputs: dict[str, Any],
+        attempt: int = 1,
+        retry_of_run_id: str | None = None,
+        started_at: str | None = None,
+    ) -> None:
+        safe_inputs = self._redact(inputs)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, project_id, session_id, plan_hash, model_mode, status,
+                    initial_session_version, attempt, retry_of_run_id, inputs_json, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    project_id,
+                    session_id,
+                    plan_hash,
+                    model_mode,
+                    initial_session_version,
+                    attempt,
+                    retry_of_run_id,
+                    json.dumps(safe_inputs, ensure_ascii=False),
+                    started_at or _utc_now_iso(),
+                ),
+            )
+
+    def mark_run_running(self, run_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE runs SET status = 'running' WHERE run_id = ? AND status = 'queued'",
+                (run_id,),
+            )
+
+    def finish_run_without_commit(
+        self,
+        *,
+        run_id: str,
+        status: str,
+        error: dict[str, Any] | None = None,
+        duration_ms: float = 0.0,
+        ended_at: str | None = None,
+    ) -> None:
+        safe_error = self._redact(error) if error is not None else None
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET status = ?, error_json = ?, ended_at = ?, duration_ms = ?
+                WHERE run_id = ? AND status IN ('queued', 'running')
+                """,
+                (
+                    status,
+                    json.dumps(safe_error, ensure_ascii=False) if safe_error is not None else None,
+                    ended_at or _utc_now_iso(),
+                    max(0.0, float(duration_ms)),
+                    run_id,
+                ),
+            )
+
+    def atomic_commit_run(
+        self,
+        *,
+        run_id: str,
+        project_id: str,
+        session_id: str,
+        expected_version: int,
+        new_state: dict[str, Any],
+        outputs: dict[str, Any],
+        duration_ms: float,
+        ended_at: str | None = None,
+    ) -> int:
+        """Atomically commit session state (optimistic version check) + succeeded run status."""
+        now = ended_at or _utc_now_iso()
+        safe_state = self._redact(new_state)
+        safe_outputs = self._redact(outputs)
+        state_json = json.dumps(safe_state, ensure_ascii=False)
+        outputs_json = json.dumps(safe_outputs, ensure_ascii=False)
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT version FROM sessions WHERE project_id = ? AND session_id = ?",
+                    (project_id, session_id),
+                ).fetchone()
+                actual_version = int(row["version"]) if row is not None else 0
+                if actual_version != expected_version:
+                    self._conn.execute("ROLLBACK")
+                    raise SessionVersionConflictError(session_id, expected_version, actual_version)
+
+                next_version = expected_version + 1
+                if row is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO sessions (project_id, session_id, version, state_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (project_id, session_id, next_version, state_json, now),
+                    )
+                else:
+                    cursor = self._conn.execute(
+                        """
+                        UPDATE sessions
+                        SET version = ?, state_json = ?, updated_at = ?
+                        WHERE project_id = ? AND session_id = ? AND version = ?
+                        """,
+                        (next_version, state_json, now, project_id, session_id, expected_version),
+                    )
+                    if cursor.rowcount != 1:
+                        self._conn.execute("ROLLBACK")
+                        raise SessionVersionConflictError(
+                            session_id, expected_version, actual_version
+                        )
+
+                self._conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'succeeded', final_session_version = ?,
+                        outputs_json = ?, ended_at = ?, duration_ms = ?
+                    WHERE run_id = ?
+                    """,
+                    (next_version, outputs_json, now, max(0.0, float(duration_ms)), run_id),
+                )
+                self._conn.execute("COMMIT")
+                return next_version
+            except SessionVersionConflictError:
+                raise
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                return None
+            return {
+                "run_id": row["run_id"],
+                "project_id": row["project_id"],
+                "session_id": row["session_id"],
+                "plan_hash": row["plan_hash"],
+                "model_mode": row["model_mode"],
+                "status": row["status"],
+                "initial_session_version": row["initial_session_version"],
+                "final_session_version": row["final_session_version"],
+                "attempt": row["attempt"],
+                "retry_of_run_id": row["retry_of_run_id"],
+                "inputs": json.loads(row["inputs_json"]),
+                "outputs": json.loads(row["outputs_json"]) if row["outputs_json"] else None,
+                "error": json.loads(row["error_json"]) if row["error_json"] else None,
+                "started_at": row["started_at"],
+                "ended_at": row["ended_at"],
+                "duration_ms": row["duration_ms"],
+            }
+
+    # --- Trace operations ---
+
+    def append_trace_event(
+        self,
+        *,
+        run_id: str,
+        seq: int,
+        execution_id: str,
+        parent_execution_id: str | None,
+        event_type: str,
+        payload: dict[str, Any],
+        status: str | None = None,
+        node_id: str | None = None,
+        duration_ms: float | None = None,
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        safe_payload = self._redact(payload)
+        safe_duration = max(0.0, float(duration_ms)) if duration_ms is not None else None
+        ts = timestamp or _utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO trace_events (
+                    run_id, seq, execution_id, parent_execution_id, event_type,
+                    status, node_id, timestamp, duration_ms, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    seq,
+                    execution_id,
+                    parent_execution_id,
+                    event_type,
+                    status,
+                    node_id,
+                    ts,
+                    safe_duration,
+                    json.dumps(safe_payload, ensure_ascii=False),
+                ),
+            )
+        return {
+            "run_id": run_id,
+            "seq": seq,
+            "execution_id": execution_id,
+            "parent_execution_id": parent_execution_id,
+            "event_type": event_type,
+            "status": status,
+            "node_id": node_id,
+            "timestamp": ts,
+            "duration_ms": safe_duration,
+            "payload": safe_payload,
+        }
+
+    def get_trace_events(self, run_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM trace_events WHERE run_id = ? ORDER BY seq ASC",
+                (run_id,),
+            ).fetchall()
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "seq": int(r["seq"]),
+                    "execution_id": r["execution_id"],
+                    "parent_execution_id": r["parent_execution_id"],
+                    "event_type": r["event_type"],
+                    "status": r["status"],
+                    "node_id": r["node_id"],
+                    "timestamp": r["timestamp"],
+                    "duration_ms": r["duration_ms"],
+                    "payload": json.loads(r["payload_json"]),
+                }
+                for r in rows
+            ]

@@ -41,4 +41,42 @@ Clearbox（明盒）是一个开源、可视化、透明、跨框架的 Agent �
 
 ## 命令
 
-M1 脚手架落地后，由开发团队在这里补充安装、启动、测试、契约测试、lint 的命令。
+```bash
+# 安装工作区依赖与独立原生插件虚拟环境（ARCH-5）
+uv sync --all-packages --python 3.12
+(cd plugins/native && uv sync --python 3.12)
+
+# 启动与运行 CLI（M1 回放模式，无需 Key / 无需外网）
+uv run --no-sync clearbox validate fixtures/f01/agent.clearbox.yaml
+uv run --no-sync clearbox run fixtures/f01/agent.clearbox.yaml \
+  --input "我叫小明。" --recording fixtures/f01/recording.json --branch A --session A
+uv run --no-sync clearbox worker info
+uv run --no-sync clearbox export fixtures/f01/agent.clearbox.yaml \
+  --recording fixtures/f01/recording.json --out .clearbox/export-f01
+
+# 单元、契约与端到端测试 + 分模块行覆盖率门槛（DOD-02 >= 80%）
+uv run --no-sync pytest \
+  --cov=packages/spec/src/clearbox_spec \
+  --cov=packages/canonical-types/src/clearbox_canonical_types \
+  --cov=packages/plugin-sdk-py/src/clearbox_plugin_sdk \
+  --cov=apps/server/src/clearbox_server \
+  --cov-report=term-missing --cov-report=json:coverage.json
+uv run --no-sync python scripts/check_coverage.py coverage.json --threshold 80
+
+# 原生插件五项契约测试（独立虚拟环境执行，ARCH-2 / ARCH-5）
+uv run --no-sync clearbox plugin test
+(cd plugins/native && uv run --no-sync pytest)
+
+# 独立导出对照（M1-10）、Worker IPC 基准（NFR-05）
+uv run --no-sync python scripts/verify_m1_export.py
+uv run --no-sync python scripts/bench_worker_ipc.py
+
+# Lint、格式、类型检查、ARCH-4 隔离扫描、密钥扫描、依赖审计、文档清单校验
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync mypy
+uv run --no-sync python scripts/check_arch4.py
+uv run --no-sync python scripts/check_secrets.py
+uv run --no-sync python scripts/check_deps.py
+python3 scripts/acceptance_checklist.py
+```
