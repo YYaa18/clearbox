@@ -1,0 +1,34 @@
+apiVersion: clearbox/v1
+kind: Agent
+metadata:
+  name: 类型不匹配
+spec:
+  inputs: {question: Text}
+  outputs: {answer: Text}
+  state:
+    messages: {type: MessageList, scope: session, initial: [], update: append}
+  limits: {max_steps: 32, timeout_ms: 30000}
+  nodes:
+    - id: memory
+      capability: memory.buffer
+      impl: native/buffer
+      config: {}
+      read: {history: messages}
+    - id: prompt
+      capability: prompt.template
+      impl: native/template
+      config: {system: "只根据对话回答。"}
+    - id: brain
+      capability: model.chat
+      impl: native/chat
+      config: {model: "models/lesson-chat", temperature: 0}
+  edges:
+    - {from: "$input.question", to: prompt.question}
+    - {from: memory.history, to: prompt.history}
+    - {from: prompt.messages, to: brain.messages}
+    - {from: brain.reply, to: "$output.answer"}
+  commit:
+    - {to: messages, from: [prompt.current_user, brain.reply]}
+  resources:
+    models/lesson-chat: {kind: chat, profile: lesson-chat-v1}
+layout: {nodes: {}, blocks: []}

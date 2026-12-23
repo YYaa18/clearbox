@@ -1,0 +1,225 @@
+"""Minimal standalone Python exporter driven by ExecutionPlan + plugin templates (ADR-0008 / M1-10)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
+from clearbox_plugin_sdk import load_plugin_manifest
+from clearbox_server.compiler import ExecutionPlan
+from clearbox_server.worker_manager import resolve_native_plugin_dir
+
+
+def _render_input_expr(source_kind: str, source_ref: str) -> str:
+    if source_kind == "input":
+        return f"inputs[{source_ref!r}]"
+    if source_kind == "state":
+        return f"session_state.get({source_ref!r}, [])"
+    if source_kind == "node":
+        owner, port = source_ref.split(".", 1)
+        return f"out_{owner}[{port!r}]"
+    raise ValueError(f"Unknown binding source_kind: {source_kind!r}")
+
+
+def export_minimal_python(
+    *,
+    plan: ExecutionPlan,
+    recording_path: Path,
+    output_dir: Path,
+    plugin_dir: Path | None = None,
+) -> Path:
+    """Export a self-contained Python replay project with ZERO Clearbox imports."""
+    pdir = plugin_dir or resolve_native_plugin_dir()
+    manifest = load_plugin_manifest(pdir, validate_contracts=False)
+    manifest_map = {e.node: e for e in manifest.provides}
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    resource_map = plan.resolved_model_map()
+
+    node_snippets: list[str] = []
+    for node in plan.nodes:
+        if node.impl not in manifest_map:
+            raise ValueError(
+                f"Export blocked: missing codegen template for node implementation {node.impl!r}."
+            )
+        entry = manifest_map[node.impl]
+        tpl_path = pdir / entry.codegen_path
+        if not tpl_path.exists():
+            raise FileNotFoundError(f"Export blocked: codegen template missing at {tpl_path}.")
+        env = Environment(
+            loader=FileSystemLoader(str(tpl_path.parent)),
+            undefined=StrictUndefined,
+            trim_blocks=True,
+            lstrip_blocks=True,
+        )
+        template = env.get_template(tpl_path.name)
+        input_bindings = {
+            b.port: _render_input_expr(b.source_kind, b.source_ref) for b in node.input_bindings
+        }
+        snippet = template.render(
+            node_id=node.id,
+            config=node.config,
+            input_bindings=input_bindings,
+            output_var=f"out_{node.id}",
+            read_bindings=node.read_bindings,
+            resource_map=resource_map,
+        )
+        node_snippets.append(snippet.rstrip())
+
+    output_entries = []
+    for out_key, out_ref in plan.output_bindings.items():
+        owner, port = out_ref.split(".", 1)
+        output_entries.append(f"{out_key!r}: out_{owner}[{port!r}]")
+    output_lines = [f"    outputs = {{ {', '.join(output_entries)} }}"]
+    commit_lines: list[str] = []
+    for commit in plan.commits:
+        commit_lines.append(
+            f"    # Commit -> session_state[{commit.target_state!r}] ({commit.update_mode})"
+        )
+        if commit.update_mode == "append":
+            commit_lines.append(f"    _items = list(new_state.get({commit.target_state!r}, []))")
+            for src in commit.sources:
+                owner, port = src.split(".", 1)
+                commit_lines.append(f"    _val = out_{owner}[{port!r}]")
+                commit_lines.append(
+                    "    _items.extend(_val) if isinstance(_val, list) else _items.append(_val)"
+                )
+            commit_lines.append(f"    new_state[{commit.target_state!r}] = _items")
+        else:
+            owner, port = commit.sources[-1].split(".", 1)
+            commit_lines.append(f"    new_state[{commit.target_state!r}] = out_{owner}[{port!r}]")
+
+    indented_nodes = "\n\n".join(
+        "\n".join(f"    {line}" if line else "" for line in snippet.splitlines())
+        for snippet in node_snippets
+    )
+
+    main_py = f'''#!/usr/bin/env python3
+"""Standalone Clearbox export (generated from ExecutionPlan).
+
+Plan hash: {plan.plan_hash}
+Compiler:  {plan.compiler_version}
+Zero Clearbox package imports required. Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+
+
+def _normalize(value: Any) -> Any:
+    if isinstance(value, dict):
+        out = {{}}
+        for k in sorted(value.keys()):
+            v = value[k]
+            if k == "temperature" and isinstance(v, int) and not isinstance(v, bool):
+                v = float(v)
+            out[k] = _normalize(v)
+        return out
+    if isinstance(value, list):
+        return [_normalize(x) for x in value]
+    return value
+
+
+def run_once(
+    inputs: dict[str, Any],
+    session_state: dict[str, Any],
+    recording: dict[str, Any],
+    *,
+    turn: int = 1,
+    branch: str | None = None,
+) -> dict[str, Any]:
+    """Execute one turn of the exported Agent offline in replay mode."""
+    captured_requests: list[dict[str, Any]] = []
+
+    def call_gateway(
+        *,
+        logical_node: str,
+        request: dict[str, Any],
+        turn: int,
+        call_index: int,
+    ) -> dict[str, Any]:
+        norm = _normalize(request)
+        captured_requests.append({{"logical_node": logical_node, "turn": turn, "call_index": call_index, "request": norm}})
+        candidates = [
+            e
+            for e in recording["entries"]
+            if e.get("logical_node") == logical_node
+            and (branch is None or e.get("branch") == branch)
+        ]
+        for entry in candidates:
+            if _normalize(entry["request"]) == norm:
+                return dict(entry["response"])
+        raise RuntimeError(f"Replay miss in standalone export for {{logical_node!r}}: {{norm}}")
+
+{indented_nodes}
+
+{chr(10).join(output_lines)}
+
+    new_state = {{k: (list(v) if isinstance(v, list) else v) for k, v in session_state.items()}}
+{chr(10).join(commit_lines)}
+    return {{
+        "outputs": outputs,
+        "state_before": session_state,
+        "state_after": new_state,
+        "state_delta": {{
+            k: new_state[k][len(session_state.get(k, [])):]
+            if isinstance(new_state[k], list) and isinstance(session_state.get(k, []), list)
+            else new_state[k]
+            for k in new_state
+        }},
+        "requests": captured_requests,
+        "outbound_attempts": 0,
+    }}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run exported Clearbox Agent offline")
+    parser.add_argument("--questions", nargs="+", required=True, help="Ordered turn inputs")
+    parser.add_argument("--branch", default=None, help="Optional recording branch")
+    parser.add_argument("--recording", type=Path, default=HERE / "recording.json")
+    args = parser.parse_args()
+
+    recording = json.loads(args.recording.read_text(encoding="utf-8"))
+    state: dict[str, Any] = {json.dumps({k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "session"}, ensure_ascii=False)}
+    results = []
+    for idx, q in enumerate(args.questions, start=1):
+        res = run_once({{"question": q}}, state, recording, turn=idx, branch=args.branch)
+        state = res["state_after"]
+        results.append(res)
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+    (output_dir / "main.py").write_text(main_py, encoding="utf-8")
+    (output_dir / "plan.json").write_text(
+        json.dumps(plan.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    shutil.copy2(recording_path, output_dir / "recording.json")
+    (output_dir / "requirements.txt").write_text(
+        "# Stdlib-only standalone native export (zero Clearbox or third-party dependencies)\n",
+        encoding="utf-8",
+    )
+    (output_dir / "README.md").write_text(
+        f"# Exported Clearbox Agent: {plan.agent_name}\n\n"
+        f"- Plan hash: `{plan.plan_hash}`\n"
+        f"- Compiler: `{plan.compiler_version}`\n\n"
+        "## Run offline (zero Clearbox imports required)\n\n"
+        "```bash\n"
+        'python main.py --questions "我叫小明。" "我叫什么？" --branch A\n'
+        "```\n",
+        encoding="utf-8",
+    )
+    return output_dir

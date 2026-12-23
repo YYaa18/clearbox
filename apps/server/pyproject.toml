@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clearbox-server"
+version = "0.1.0"
+description = "Clearbox compiler, orchestrator engine, model gateway, trace store, minimal exporter, and CLI"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "clearbox-spec",
+    "clearbox-canonical-types",
+    "clearbox-plugin-sdk",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+    "PyYAML>=6.0.2,<7",
+    "Jinja2>=3.1.4,<4",
+]
+
+[project.scripts]
+clearbox = "clearbox_server.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clearbox_server"]

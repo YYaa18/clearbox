@@ -1,0 +1,39 @@
+{
+  "fixture": "F02",
+  "version": "1.0.0",
+  "description": "Independent expected validation/compile/runtime error codes for F02",
+  "error_codes": {
+    "IR_MISSING_VERSION": "Missing required apiVersion field",
+    "IR_UNSUPPORTED_VERSION": "Unsupported or future apiVersion",
+    "IR_SCHEMA_ERROR": "JSON Schema structural validation error",
+    "IR_DUPLICATE_NODE_ID": "Duplicate node id in spec.nodes",
+    "IR_UNKNOWN_NODE_REF": "Edge or commit references nonexistent node",
+    "IR_UNKNOWN_PORT_REF": "Edge or commit references nonexistent port",
+    "IR_TYPE_MISMATCH": "Connected output/input ports have incompatible canonical types",
+    "IR_MULTI_SOURCE_PORT": "Multiple edges write to the same scalar input port",
+    "IR_DUPLICATE_COMMIT_TARGET": "Multiple commit rules target the same state key",
+    "IR_RESERVED_NAME_CONFLICT": "Local node/state/input/output name conflicts with reserved boundary",
+    "IR_CYCLE_DETECTED": "Ordinary edge graph contains a cycle",
+    "IR_INVALID_LOOP_LIMIT": "Bounded loop max_iterations missing, <= 0, or non-integer",
+    "IR_MISSING_REQUIRED_INPUT": "Required node input port is unbound",
+    "IR_UNREACHABLE_OUTPUT": "Declared Agent output port is not connected",
+    "IR_UNKNOWN_RESOURCE": "Node references undeclared resource",
+    "IR_INVALID_STATE_UPDATE": "append update used on non-list state type"
+  },
+  "variants": [
+    {"id": "missing_version", "file": "missing_version.clearbox.yaml", "expected_error_code": "IR_MISSING_VERSION", "expected_field_path": "$.apiVersion"},
+    {"id": "future_version", "file": "future_version.clearbox.yaml", "expected_error_code": "IR_UNSUPPORTED_VERSION", "expected_field_path": "$.apiVersion"},
+    {"id": "duplicate_node_id", "file": "duplicate_node_id.clearbox.yaml", "expected_error_code": "IR_DUPLICATE_NODE_ID", "expected_field_path": "$.spec.nodes[3].id"},
+    {"id": "unknown_node_ref", "file": "unknown_node_ref.clearbox.yaml", "expected_error_code": "IR_UNKNOWN_NODE_REF", "expected_field_path": "$.spec.edges[2].from"},
+    {"id": "unknown_port_ref", "file": "unknown_port_ref.clearbox.yaml", "expected_error_code": "IR_UNKNOWN_PORT_REF", "expected_field_path": "$.spec.edges[3].from"},
+    {"id": "type_mismatch", "file": "type_mismatch.clearbox.yaml", "expected_error_code": "IR_TYPE_MISMATCH", "expected_field_path": "$.spec.edges[3]"},
+    {"id": "multi_source_port", "file": "multi_source_port.clearbox.yaml", "expected_error_code": "IR_MULTI_SOURCE_PORT", "expected_field_path": "$.spec.edges[4].to"},
+    {"id": "duplicate_commit", "file": "duplicate_commit.clearbox.yaml", "expected_error_code": "IR_DUPLICATE_COMMIT_TARGET", "expected_field_path": "$.spec.commit[1].to"},
+    {"id": "self_cycle", "file": "self_cycle.clearbox.yaml", "expected_error_code": "IR_CYCLE_DETECTED", "expected_field_path": "$.spec.edges[4]"},
+    {"id": "loop_missing_limit", "file": "loop_missing_limit.clearbox.yaml", "expected_error_code": "IR_INVALID_LOOP_LIMIT", "expected_field_path": "$.spec.nodes[2].config.max_iterations"},
+    {"id": "loop_zero_limit", "file": "loop_zero_limit.clearbox.yaml", "expected_error_code": "IR_INVALID_LOOP_LIMIT", "expected_field_path": "$.spec.nodes[2].config.max_iterations"},
+    {"id": "loop_negative_limit", "file": "loop_negative_limit.clearbox.yaml", "expected_error_code": "IR_INVALID_LOOP_LIMIT", "expected_field_path": "$.spec.nodes[2].config.max_iterations"},
+    {"id": "loop_non_int_limit", "file": "loop_non_int_limit.clearbox.yaml", "expected_error_code": "IR_INVALID_LOOP_LIMIT", "expected_field_path": "$.spec.nodes[2].config.max_iterations"},
+    {"id": "step_limit_2", "file": "step_limit_2.clearbox.yaml", "expected_status": "limit_exceeded", "expected_dispatched_nodes": ["memory", "prompt"], "expected_undispatched_nodes": ["brain"]}
+  ]
+}

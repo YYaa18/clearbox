@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v0.1.0-m*"]
+  pull_request:
+
+jobs:
+  verify:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync workspace environment
+        run: uv sync --frozen --all-packages --python ${{ matrix.python-version }}
+
+      - name: Sync isolated native plugin environment (ARCH-5)
+        working-directory: plugins/native
+        run: uv sync --frozen --python ${{ matrix.python-version }}
+
+      - name: Lint (ruff)
+        run: uv run --no-sync ruff check .
+
+      - name: Format check (ruff)
+        run: uv run --no-sync ruff format --check .
+
+      - name: Type check (mypy)
+        run: uv run --no-sync mypy
+
+      - name: Check acceptance docs
+        run: python3 scripts/acceptance_checklist.py
+
+      - name: Check ARCH-4 import isolation
+        run: uv run --no-sync python scripts/check_arch4.py
+
+      - name: Check secrets (DOD-04 / NFR-08)
+        run: uv run --no-sync python scripts/check_secrets.py
+
+      - name: Run unit, contract, and e2e tests with per-package coverage (DOD-02)
+        env:
+          CLEARBOX_NATIVE_PYTHON: ${{ github.workspace }}/plugins/native/.venv/bin/python
+        run: |
+          uv run --no-sync pytest \
+            --cov=packages/spec/src/clearbox_spec \
+            --cov=packages/canonical-types/src/clearbox_canonical_types \
+            --cov=packages/plugin-sdk-py/src/clearbox_plugin_sdk \
+            --cov=apps/server/src/clearbox_server \
+            --cov-report=term-missing \
+            --cov-report=json:coverage.json
+          uv run --no-sync python scripts/check_coverage.py coverage.json --threshold 80
+
+      - name: Run native plugin contract suite inside isolated venv (ARCH-2 / ARCH-5)
+        working-directory: plugins/native
+        run: uv run --no-sync pytest
+
+      - name: Verify standalone minimal Python export (M1-10)
+        env:
+          CLEARBOX_NATIVE_PYTHON: ${{ github.workspace }}/plugins/native/.venv/bin/python
+        run: uv run --no-sync python scripts/verify_m1_export.py
+
+      - name: Audit dependencies (NFR-09)
+        run: uv run --no-sync python scripts/check_deps.py

@@ -1,0 +1,79 @@
+{
+  "fixture": "F01",
+  "version": "1.0.0",
+  "description": "Independent expected outputs and state transitions for F01",
+  "cases": {
+    "A1": {
+      "session_id": "A",
+      "initial_version": 0,
+      "initial_messages": [],
+      "question": "我叫小明。",
+      "expected_status": "succeeded",
+      "expected_request_messages": [
+        {"role": "system", "content": "只根据对话回答。"},
+        {"role": "user", "content": "我叫小明。"}
+      ],
+      "expected_answer": "记住了。",
+      "expected_final_version": 1,
+      "expected_final_messages": [
+        {"role": "user", "content": "我叫小明。"},
+        {"role": "assistant", "content": "记住了。"}
+      ]
+    },
+    "A2": {
+      "session_id": "A",
+      "initial_version": 1,
+      "question": "我叫什么？",
+      "expected_status": "succeeded",
+      "expected_request_messages": [
+        {"role": "system", "content": "只根据对话回答。"},
+        {"role": "user", "content": "我叫小明。"},
+        {"role": "assistant", "content": "记住了。"},
+        {"role": "user", "content": "我叫什么？"}
+      ],
+      "expected_answer": "小明。",
+      "expected_final_version": 2,
+      "expected_final_messages": [
+        {"role": "user", "content": "我叫小明。"},
+        {"role": "assistant", "content": "记住了。"},
+        {"role": "user", "content": "我叫什么？"},
+        {"role": "assistant", "content": "小明。"}
+      ]
+    },
+    "B1": {
+      "session_id": "B",
+      "initial_version": 0,
+      "initial_messages": [],
+      "question": "我叫什么？",
+      "expected_status": "succeeded",
+      "expected_request_messages": [
+        {"role": "system", "content": "只根据对话回答。"},
+        {"role": "user", "content": "我叫什么？"}
+      ],
+      "expected_answer": "没有名字信息。",
+      "expected_final_version": 1,
+      "expected_final_messages": [
+        {"role": "user", "content": "我叫什么？"},
+        {"role": "assistant", "content": "没有名字信息。"}
+      ]
+    },
+    "A2_failures": {
+      "variants": ["gateway_error", "cancelled", "timed_out"],
+      "expected_session_version": 1,
+      "expected_message_count": 2
+    },
+    "A2_conflict": {
+      "concurrent_attempts": 2,
+      "expected_succeeded_count": 1,
+      "expected_conflict_count": 1,
+      "expected_final_version": 2,
+      "expected_final_message_count": 4
+    },
+    "A2_retry": {
+      "expected_first_status": "failed",
+      "expected_retry_status": "succeeded",
+      "expected_final_version": 2,
+      "expected_final_message_count": 4
+    }
+  }
+}

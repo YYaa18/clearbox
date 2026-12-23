@@ -1,0 +1,131 @@
+{
+  "schema_version": "clearbox-recording/v1",
+  "id": "f01-remember-name",
+  "version": "1.0.0",
+  "description": "F01 two-turn chat & commit fixture recording (docs/acceptance/fixtures.md)",
+  "bindings": {
+    "brain": {
+      "capability": "model.chat",
+      "impl": "native/chat"
+    }
+  },
+  "entries": [
+    {
+      "id": "f01-a1",
+      "branch": "A",
+      "logical_node": "brain",
+      "turn": 1,
+      "call_index": 0,
+      "request": {
+        "model": "lesson-chat-v1",
+        "temperature": 0,
+        "messages": [
+          {"role": "system", "content": "只根据对话回答。"},
+          {"role": "user", "content": "我叫小明。"}
+        ],
+        "tools": []
+      },
+      "response": {
+        "id": "resp-f01-a1",
+        "model": "lesson-chat-v1",
+        "message": {"role": "assistant", "content": "记住了。"},
+        "finish_reasons": ["stop"],
+        "usage": {"input_tokens": 24, "output_tokens": 5}
+      }
+    },
+    {
+      "id": "f01-a2",
+      "branch": "A",
+      "logical_node": "brain",
+      "turn": 2,
+      "call_index": 0,
+      "request": {
+        "model": "lesson-chat-v1",
+        "temperature": 0,
+        "messages": [
+          {"role": "system", "content": "只根据对话回答。"},
+          {"role": "user", "content": "我叫小明。"},
+          {"role": "assistant", "content": "记住了。"},
+          {"role": "user", "content": "我叫什么？"}
+        ],
+        "tools": []
+      },
+      "response": {
+        "id": "resp-f01-a2",
+        "model": "lesson-chat-v1",
+        "message": {"role": "assistant", "content": "小明。"},
+        "finish_reasons": ["stop"],
+        "usage": {"input_tokens": 38, "output_tokens": 3}
+      }
+    },
+    {
+      "id": "f01-b1",
+      "branch": "B",
+      "logical_node": "brain",
+      "turn": 1,
+      "call_index": 0,
+      "request": {
+        "model": "lesson-chat-v1",
+        "temperature": 0,
+        "messages": [
+          {"role": "system", "content": "只根据对话回答。"},
+          {"role": "user", "content": "我叫什么？"}
+        ],
+        "tools": []
+      },
+      "response": {
+        "id": "resp-f01-b1",
+        "model": "lesson-chat-v1",
+        "message": {"role": "assistant", "content": "没有名字信息。"},
+        "finish_reasons": ["stop"],
+        "usage": {"input_tokens": 22, "output_tokens": 7}
+      }
+    },
+    {
+      "id": "f01-hello-a",
+      "branch": "lesson1-a",
+      "logical_node": "brain",
+      "turn": 1,
+      "call_index": 0,
+      "request": {
+        "model": "lesson-chat-v1",
+        "temperature": 0,
+        "messages": [
+          {"role": "system", "content": "只回答甲。"},
+          {"role": "user", "content": "你好"}
+        ],
+        "tools": []
+      },
+      "response": {
+        "id": "resp-f01-hello-a",
+        "model": "lesson-chat-v1",
+        "message": {"role": "assistant", "content": "甲"},
+        "finish_reasons": ["stop"],
+        "usage": {"input_tokens": 12, "output_tokens": 2}
+      }
+    },
+    {
+      "id": "f01-hello-b",
+      "branch": "lesson1-b",
+      "logical_node": "brain",
+      "turn": 1,
+      "call_index": 0,
+      "request": {
+        "model": "lesson-chat-v1",
+        "temperature": 0,
+        "messages": [
+          {"role": "system", "content": "只回答乙。"},
+          {"role": "user", "content": "你好"}
+        ],
+        "tools": []
+      },
+      "response": {
+        "id": "resp-f01-hello-b",
+        "model": "lesson-chat-v1",
+        "message": {"role": "assistant", "content": "乙"},
+        "finish_reasons": ["stop"],
+        "usage": {"input_tokens": 12, "output_tokens": 2}
+      }
+    }
+  ]
+}

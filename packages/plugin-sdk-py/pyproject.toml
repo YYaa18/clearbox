@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "clearbox-plugin-sdk"
+version = "0.1.0"
+description = "Clearbox Python Plugin SDK: @clearbox.node, manifest validation, JSON-RPC worker runtime, and contract test suite"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "clearbox-canonical-types",
+    "jsonschema>=4.23,<5",
+    "PyYAML>=6.0.2,<7",
+    "Jinja2>=3.1.4,<4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clearbox_plugin_sdk"]

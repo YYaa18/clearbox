@@ -1,0 +1,29 @@
+# Node: {{ node_id }} (model.chat / native/chat)
+{% set model_ref = config.get("model", "") %}
+{% set resolved_model = resource_map.get(model_ref, model_ref) %}
+_req_{{ node_id }} = {
+    "model": {{ resolved_model | tojson }},
+    "temperature": {{ config.get("temperature", 0.0) | float }},
+    "messages": [
+        {k: v for k, v in m.items() if k in ("role", "content", "tool_calls", "tool_call_id", "name") and v not in (None, [])}
+        for m in ({{ input_bindings.get("messages", "[]") }})
+    ],
+    "tools": [],
+}
+_resp_{{ node_id }} = call_gateway(
+    logical_node={{ node_id | tojson }},
+    request=_req_{{ node_id }},
+    turn=turn,
+    call_index=0,
+)
+_reply_raw_{{ node_id }} = dict(_resp_{{ node_id }}["message"])
+{{ output_var }} = {
+    "reply": {
+        "role": _reply_raw_{{ node_id }}["role"],
+        "content": _reply_raw_{{ node_id }}.get("content", ""),
+        "tool_calls": list(_reply_raw_{{ node_id }}.get("tool_calls") or []),
+        "tool_call_id": _reply_raw_{{ node_id }}.get("tool_call_id"),
+        "name": _reply_raw_{{ node_id }}.get("name"),
+        "metadata": dict(_reply_raw_{{ node_id }}.get("metadata") or {}),
+    },
+}
