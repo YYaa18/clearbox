@@ -71,6 +71,11 @@ uv run --no-sync clearbox plugin test
 uv run --no-sync python scripts/verify_m1_export.py
 uv run --no-sync python scripts/bench_worker_ipc.py
 
+# 重置本地运行数据与清理环境（FIX-09）
+rm -rf .clearbox coverage.json
+# 完全重建虚拟环境（含独立原生插件 venv）
+rm -rf .venv plugins/native/.venv && uv sync --frozen --all-packages --python 3.12 && (cd plugins/native && uv sync --frozen --python 3.12)
+
 # Lint、格式、类型检查、ARCH-4 隔离扫描、密钥扫描、依赖审计、文档清单校验
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .

@@ -1,7 +1,7 @@
 # Node: {{ node_id }} (model.chat / native/chat)
 {% set model_ref = config.get("model", "") %}
 {% set resolved_model = resource_map.get(model_ref, model_ref) %}
-_req_{{ node_id }} = {
+_req_{{ var_id }} = {
     "model": {{ resolved_model | tojson }},
     "temperature": {{ config.get("temperature", 0.0) | float }},
     "messages": [
@@ -10,20 +10,23 @@ _req_{{ node_id }} = {
     ],
     "tools": [],
 }
-_resp_{{ node_id }} = call_gateway(
+{% if config.get("max_tokens") is not none %}
+_req_{{ var_id }}["max_tokens"] = {{ config.get("max_tokens") | int }}
+{% endif %}
+_resp_{{ var_id }} = call_gateway(
     logical_node={{ node_id | tojson }},
-    request=_req_{{ node_id }},
+    request=_req_{{ var_id }},
     turn=turn,
     call_index=0,
 )
-_reply_raw_{{ node_id }} = dict(_resp_{{ node_id }}["message"])
+_reply_raw_{{ var_id }} = dict(_resp_{{ var_id }}["message"])
 {{ output_var }} = {
     "reply": {
-        "role": _reply_raw_{{ node_id }}["role"],
-        "content": _reply_raw_{{ node_id }}.get("content", ""),
-        "tool_calls": list(_reply_raw_{{ node_id }}.get("tool_calls") or []),
-        "tool_call_id": _reply_raw_{{ node_id }}.get("tool_call_id"),
-        "name": _reply_raw_{{ node_id }}.get("name"),
-        "metadata": dict(_reply_raw_{{ node_id }}.get("metadata") or {}),
+        "role": _reply_raw_{{ var_id }}["role"],
+        "content": _reply_raw_{{ var_id }}.get("content", ""),
+        "tool_calls": list(_reply_raw_{{ var_id }}.get("tool_calls") or []),
+        "tool_call_id": _reply_raw_{{ var_id }}.get("tool_call_id"),
+        "name": _reply_raw_{{ var_id }}.get("name"),
+        "metadata": dict(_reply_raw_{{ var_id }}.get("metadata") or {}),
     },
 }

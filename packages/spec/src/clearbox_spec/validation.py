@@ -132,6 +132,26 @@ def validate_ir_structure(data: Any, schema: dict[str, Any]) -> list[ValidationI
     return issues
 
 
+def _check_initial_value(state_type: str, value: Any) -> bool:
+    if state_type in LIST_TYPES:
+        return isinstance(value, list)
+    if state_type == "Text":
+        return isinstance(value, str)
+    if state_type == "JSON":
+        return True
+    if state_type in {
+        "Message",
+        "Document",
+        "ToolCall",
+        "ToolResult",
+        "Embedding",
+        "ResourceRef",
+        "State",
+    }:
+        return value is None or isinstance(value, dict)
+    return True
+
+
 def validate_ir_semantics(
     data: dict[str, Any],
     capability_ports: dict[str, CapabilityPorts] | None = None,
@@ -199,9 +219,22 @@ def validate_ir_semantics(
                     suggestion="Change update to 'replace' or use a list type (MessageList/DocumentList).",
                 )
             )
+        if not _check_initial_value(state_spec.get("type", ""), state_spec.get("initial")):
+            issues.append(
+                ValidationIssue(
+                    code="IR_INVALID_STATE_INITIAL",
+                    field_path=f"$.spec.state.{state_name}.initial",
+                    message=(
+                        f"Initial value {state_spec.get('initial')!r} is incompatible with "
+                        f"state type {state_spec.get('type')!r}."
+                    ),
+                    suggestion=f"Provide an initial value matching {state_spec.get('type')!r}.",
+                )
+            )
 
     # 3. Check node config (loop limits & resource references) & state reads
     bound_inputs: dict[str, set[str]] = defaultdict(set)
+    target_sources: dict[str, list[str]] = defaultdict(list)
     for idx, node in enumerate(nodes):
         node_id = node["id"]
         cap = node["capability"]
@@ -275,6 +308,7 @@ def validate_ir_semantics(
                         )
                     )
             bound_inputs[node_id].add(port_name)
+            target_sources[f"{node_id}.{port_name}"].append(f"read:{state_key}")
 
     def _resolve_source_type(ref: str, path: str, edge_index: int | None = None) -> str | None:
         owner, port = _split_ref(ref)
@@ -369,7 +403,6 @@ def validate_ir_semantics(
         return port_sig.type, port_sig.multi
 
     # 4. Validate edges, port types, scalar multi-source, reachable outputs, and graph cycles
-    target_sources: dict[str, list[int]] = defaultdict(list)
     connected_outputs: set[str] = set()
     adj: dict[str, list[tuple[str, int]]] = defaultdict(list)
 
@@ -379,14 +412,16 @@ def validate_ir_semantics(
         src_type = _resolve_source_type(src, f"$.spec.edges[{idx}].from", edge_index=idx)
         dst_type, is_multi = _resolve_target_port(dst, f"$.spec.edges[{idx}].to", edge_index=idx)
 
-        target_sources[dst].append(idx)
+        target_sources[dst].append(f"edge[{idx}]:{src}")
         if not is_multi and len(target_sources[dst]) > 1:
             issues.append(
                 ValidationIssue(
                     code="IR_MULTI_SOURCE_PORT",
                     field_path=f"$.spec.edges[{idx}].to",
-                    message=f"Scalar input port {dst!r} has multiple incoming edges.",
-                    suggestion="Keep a single source edge for this scalar port.",
+                    message=(
+                        f"Scalar input port {dst!r} has multiple sources: {target_sources[dst]}."
+                    ),
+                    suggestion="Keep a single source (either edge or read binding) for this scalar port.",
                     edge_index=idx,
                 )
             )

@@ -9,12 +9,16 @@ from typing import Any
 SENSITIVE_KEY_PARTS: tuple[str, ...] = (
     "api_key",
     "apikey",
+    "x_api_key",
     "authorization",
+    "bearer",
     "secret",
     "password",
     "passwd",
     "access_token",
     "auth_token",
+    "refresh_token",
+    "token",
     "private_key",
     "credential",
 )
@@ -25,12 +29,30 @@ SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bcb_test_secret_[A-Za-z0-9_-]{4,}\b"),
-    re.compile(r"Bearer\s+[A-Za-z0-9._-]{12,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+    re.compile(
+        r"(?i)(?:api[_-]?key|x-api-key|secret|password|token)\s*[:=]\s*['\"]?[A-Za-z0-9._-]{12,}['\"]?"
+    ),
+)
+
+
+SAFE_NUMERIC_KEYS: frozenset[str] = frozenset(
+    {
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+        "gen_ai.request.max_tokens",
+        "input_tokens",
+        "output_tokens",
+        "max_tokens",
+        "total_tokens",
+    }
 )
 
 
 def _is_sensitive_key(key: str) -> bool:
     lower = key.lower().replace("-", "_")
+    if lower in SAFE_NUMERIC_KEYS:
+        return False
     return any(part in lower for part in SENSITIVE_KEY_PARTS)
 
 
