@@ -74,11 +74,12 @@ class ReplayMissError(GatewayError):
         *,
         first_diff: dict[str, Any],
         available_branches: list[str],
+        error_type: str = "replay_miss",
     ) -> None:
         self.available_branches = available_branches
         super().__init__(
             message,
-            error_type="replay_miss",
+            error_type=error_type,
             first_diff=first_diff,
             suggestion=(
                 "Restore the recorded parameter/message or switch to a matching recording branch "
@@ -175,39 +176,69 @@ class RecordingBook:
                 available_branches=self.available_branches(),
             )
 
-        if turn is not None:
-            turn_candidates = [e for e in candidates if e.get("turn") == turn]
-            if not turn_candidates:
-                avail_turns = sorted({str(e.get("turn")) for e in candidates})
+        def _filter_int_index(
+            pool: list[dict[str, Any]], field_name: str, target: int
+        ) -> list[dict[str, Any]]:
+            # Strictly reject bool or non-int indices in recording entries (True == 1, False == 0 trap).
+            for entry in pool:
+                val = entry.get(field_name)
+                if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+                    raise ReplayMissError(
+                        f"Invalid recording index type for {field_name!r}: expected int, got {val!r} ({type(val).__name__}).",
+                        first_diff={
+                            "path": f"$.{field_name}",
+                            "expected": target,
+                            "actual": val,
+                            "reason": "invalid_index_type",
+                        },
+                        available_branches=self.available_branches(),
+                        error_type="invalid_response",
+                    )
+            matched = [
+                e for e in pool if type(e.get(field_name)) is int and e.get(field_name) == target
+            ]
+            if not matched:
+                avail = sorted({str(e.get(field_name)) for e in pool})
                 raise ReplayMissError(
-                    f"Replay miss for node {logical_node!r}: no entry for turn={turn} "
-                    f"(available turns: {avail_turns}).",
+                    f"Replay miss for node {logical_node!r}: no entry for {field_name}={target} "
+                    f"(available {field_name}: {avail}).",
+                    first_diff={
+                        "path": f"$.{field_name}",
+                        "expected": avail,
+                        "actual": target,
+                        "reason": f"{field_name}_mismatch",
+                    },
+                    available_branches=self.available_branches(),
+                )
+            return matched
+
+        if turn is not None:
+            if isinstance(turn, bool) or not isinstance(turn, int):
+                raise ReplayMissError(
+                    f"Invalid request index type for 'turn': expected int, got {turn!r}.",
                     first_diff={
                         "path": "$.turn",
-                        "expected": avail_turns,
+                        "expected": "int",
                         "actual": turn,
-                        "reason": "turn_mismatch",
+                        "reason": "invalid_index_type",
                     },
                     available_branches=self.available_branches(),
                 )
-            candidates = turn_candidates
+            candidates = _filter_int_index(candidates, "turn", turn)
 
         if call_index is not None:
-            idx_candidates = [e for e in candidates if e.get("call_index") == call_index]
-            if not idx_candidates:
-                avail_idx = sorted({str(e.get("call_index")) for e in candidates})
+            if isinstance(call_index, bool) or not isinstance(call_index, int):
                 raise ReplayMissError(
-                    f"Replay miss for node {logical_node!r}: no entry for call_index={call_index} "
-                    f"(available call_index: {avail_idx}).",
+                    f"Invalid request index type for 'call_index': expected int, got {call_index!r}.",
                     first_diff={
                         "path": "$.call_index",
-                        "expected": avail_idx,
+                        "expected": "int",
                         "actual": call_index,
-                        "reason": "call_index_mismatch",
+                        "reason": "invalid_index_type",
                     },
                     available_branches=self.available_branches(),
                 )
-            candidates = idx_candidates
+            candidates = _filter_int_index(candidates, "call_index", call_index)
 
         matches: list[dict[str, Any]] = []
         best_diff: list[dict[str, Any]] | None = None
@@ -237,6 +268,7 @@ class RecordingBook:
                     "reason": "replay_ambiguous",
                 },
                 available_branches=self.available_branches(),
+                error_type="replay_ambiguous",
             )
 
         assert best_diff is not None
@@ -366,7 +398,14 @@ class ModelGateway:
             base_attrs[ERROR_TYPE] = "replay_miss"
             raise
 
-        resp = dict(entry.get("response") or {})
+        raw_resp = entry.get("response")
+        if not isinstance(raw_resp, dict):
+            raise GatewayError(
+                f"Invalid recorded/model response: expected object, got {type(raw_resp).__name__}.",
+                error_type="invalid_response",
+                suggestion="Ensure recording entry 'response' is a JSON object.",
+            )
+        resp = dict(raw_resp)
         # Validate response payload strictly BEFORE declaring success (FIX-04 / r3 3.3).
         msg_obj = resp.get("message")
         if not isinstance(msg_obj, dict) or msg_obj.get("role") != "assistant":

@@ -170,23 +170,31 @@ def _check_node_contracts(
                 )
     checks["converters"] = conv_ok
 
-    # 3. Executor contract (real execution with controlled context)
+    # 3. Executor contract (real execution with controlled context & behavioral check for model.chat)
     outputs: dict[str, Any] = {}
     inputs = sample_inputs.get(entry.node, {})
     config = sample_configs.get(entry.node, {})
     try:
-        ctx = NodeContext(
-            node_id="contract-test",
-            execution_id="exec-contract-1",
-            run_id="run-contract-1",
-            gateway_chat=lambda payload: {
-                "id": "resp-contract",
-                "model": payload["request"]["model"],
-                "message": {"role": "assistant", "content": "contract-ok"},
-                "finish_reasons": ["stop"],
-                "usage": {"input_tokens": 10, "output_tokens": 2},
-            },
-        )
+        exec_gw_calls: list[dict[str, Any]] = []
+
+        def _make_ctx(fixed_reply: str) -> NodeContext:
+            def _stub_gw(payload: dict[str, Any]) -> dict[str, Any]:
+                exec_gw_calls.append(payload)
+                return {
+                    "id": "resp-contract",
+                    "model": payload["request"]["model"],
+                    "message": {"role": "assistant", "content": fixed_reply},
+                    "finish_reasons": ["stop"],
+                    "usage": {"input_tokens": 10, "output_tokens": 2},
+                }
+
+            return NodeContext(
+                node_id="contract-test",
+                execution_id="exec-contract-1",
+                run_id="run-contract-1",
+                gateway_chat=_stub_gw,
+            )
+
         call_kwargs: dict[str, Any] = {}
         for pname, pval in inputs.items():
             ctype = entry.inputs[pname]["type"]
@@ -194,8 +202,9 @@ def _check_node_contracts(
         call_kwargs.update(config)
         import inspect
 
-        if "ctx" in inspect.signature(fn).parameters:
-            call_kwargs["ctx"] = ctx
+        has_ctx = "ctx" in inspect.signature(fn).parameters
+        if has_ctx:
+            call_kwargs["ctx"] = _make_ctx("CONTRACT_REPLY_1")
         raw_out = fn(**call_kwargs)
         if not isinstance(raw_out, dict) or not set(entry.outputs.keys()).issubset(raw_out.keys()):
             violations.append(
@@ -209,7 +218,50 @@ def _check_node_contracts(
             for pname in entry.outputs:
                 ctype = entry.outputs[pname]["type"]
                 outputs[pname] = converters[ctype].from_native(raw_out[pname])
-            checks["executor"] = True
+            if entry.capability == "model.chat":
+                if len(exec_gw_calls) != 1:
+                    violations.append(
+                        ContractViolation(
+                            entry.node,
+                            "executor",
+                            f"model.chat executor must invoke gateway_chat once, got {len(exec_gw_calls)}.",
+                        )
+                    )
+                else:
+                    sent_msgs = (exec_gw_calls[0].get("request") or {}).get("messages", [])
+                    exp_msgs = inputs.get("messages", [])
+                    if [(m.get("role"), m.get("content")) for m in sent_msgs] != [
+                        (m.get("role"), m.get("content")) for m in exp_msgs
+                    ]:
+                        violations.append(
+                            ContractViolation(
+                                entry.node,
+                                "executor",
+                                "model.chat executor altered or dropped input messages sent to gateway.",
+                            )
+                        )
+                    elif has_ctx:
+                        # Fixed input, changed stub reply -> output MUST map gateway response!
+                        call_kwargs_2 = dict(call_kwargs)
+                        call_kwargs_2["ctx"] = _make_ctx("CONTRACT_REPLY_2")
+                        raw_out_2 = fn(**call_kwargs_2)
+                        out2_reply = converters[entry.outputs["reply"]["type"]].from_native(
+                            raw_out_2["reply"]
+                        )
+                        if out2_reply.get("content") != "CONTRACT_REPLY_2":
+                            violations.append(
+                                ContractViolation(
+                                    entry.node,
+                                    "executor",
+                                    "model.chat executor ignored gateway response content.",
+                                )
+                            )
+                        else:
+                            checks["executor"] = True
+                    else:
+                        checks["executor"] = True
+            else:
+                checks["executor"] = True
     except Exception as exc:
         violations.append(ContractViolation(entry.node, "executor", f"Executor raised: {exc}"))
 

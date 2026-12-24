@@ -298,34 +298,59 @@ class OrchestratorEngine:
         def finalize_non_success(status: str, error_dict: dict[str, Any]) -> RunResult:
             assert status in TERMINAL_STATES and status != "succeeded"
             safe_err = redact_value(error_dict, extra_literals=self.secret_literals)
-            dur = max(0.0, self.clock.now_ms() - start_ms)
-            self.db.finish_run_without_commit(
-                run_id=run_id,
-                status=status,
-                error=safe_err,
-                duration_ms=dur,
-            )
-            emit(
-                execution_id=root_exec_id,
-                parent_execution_id=None,
-                event_type="run.finished",
-                status=status,
-                duration_ms=dur,
-                payload={
+            decision_dur = max(0.0, self.clock.now_ms() - start_ms)
+            fin_payload = redact_value(
+                {
                     CLEARBOX_SCHEMA_VERSION: TRACE_SCHEMA_VERSION,
                     ERROR_TYPE: safe_err.get("error_type", status),
                     "error": safe_err,
                     "steps_used": steps_used,
+                    "decision_duration_ms": decision_dur,
                 },
+                extra_literals=self.secret_literals,
             )
-            after_snap = self.db.get_session(
-                project_id, session_id, initial_defaults=initial_defaults
+            fin_event = {
+                "execution_id": root_exec_id,
+                "parent_execution_id": None,
+                "node_id": None,
+                "payload": fin_payload,
+            }
+            persisted = self.db.finish_run_with_event(
+                run_id=run_id,
+                status=status,
+                error=safe_err,
+                duration_ms=decision_dur,
+                finished_event=fin_event,
             )
+            if not persisted:
+                safe_err = {**safe_err, "terminal_deferred": True}
+            try:
+                after_snap = self.db.get_session(
+                    snapshot.project_id, snapshot.session_id, initial_defaults=initial_defaults
+                )
+            except Exception:
+                after_snap = snapshot
+            trace_events = self.db.get_trace_events(run_id)
+            if not any(e["event_type"] == "run.finished" for e in trace_events):
+                trace_events.append(
+                    {
+                        "run_id": run_id,
+                        "seq": (max((e["seq"] for e in trace_events), default=0) + 1),
+                        "execution_id": root_exec_id,
+                        "parent_execution_id": None,
+                        "event_type": "run.finished",
+                        "status": status,
+                        "node_id": None,
+                        "timestamp": "",
+                        "duration_ms": decision_dur,
+                        "payload": fin_payload,
+                    }
+                )
             return RunResult(
                 run_id=run_id,
                 status=status,
                 plan_hash=plan.plan_hash,
-                session_id=session_id,
+                session_id=snapshot.session_id,
                 initial_session_version=snapshot.version,
                 final_session_version=None,
                 attempt=attempt,
@@ -336,17 +361,21 @@ class OrchestratorEngine:
                 error=safe_err,
                 dispatched_nodes=dispatched_nodes,
                 steps_used=steps_used,
-                duration_ms=dur,
+                duration_ms=max(decision_dur, self.clock.now_ms() - start_ms),
                 captured_requests=redact_value(
                     list(gateway.captured_requests), extra_literals=self.secret_literals
                 ),
                 state_before=redact_value(snapshot.to_dict(), extra_literals=self.secret_literals),
                 state_after=redact_value(after_snap.to_dict(), extra_literals=self.secret_literals),
-                trace_events=self.db.get_trace_events(run_id),
+                trace_events=trace_events,
             )
 
         def _resolve_ref(ref: str) -> Any:
             owner, port = ref.split(".", 1)
+            if owner == "$input":
+                if port not in inputs:
+                    raise KeyError(f"Input field {port!r} missing for reference {ref!r}.")
+                return inputs[port]
             return node_outputs[owner][port]
 
         def _check_guards() -> tuple[str, dict[str, Any]] | None:
@@ -494,8 +523,17 @@ class OrchestratorEngine:
                                     f"Trace event failed OTel GenAI validation: {schema_errs}",
                                     error_type="invalid_response",
                                 )
-                        except GatewayError as exc:
-                            last_gateway_error = exc
+                        except Exception as exc:
+                            gw_exc = (
+                                exc
+                                if isinstance(exc, GatewayError)
+                                else GatewayError(
+                                    f"Invalid model response or gateway error: {exc}",
+                                    error_type="invalid_response",
+                                    suggestion="Inspect model provider response format or recording entry.",
+                                )
+                            )
+                            last_gateway_error = gw_exc
                             call_dur = max(0.0, self.clock.now_ms() - call_start_ms)
                             emit(
                                 execution_id=call_exec_id,
@@ -512,11 +550,11 @@ class OrchestratorEngine:
                                     ),
                                     "clearbox.model_mode": gateway.mode,
                                     "clearbox.outbound_called": False,
-                                    ERROR_TYPE: exc.error_type,
-                                    "error": exc.to_dict(),
+                                    ERROR_TYPE: gw_exc.error_type,
+                                    "error": gw_exc.to_dict(),
                                 },
                             )
-                            raise
+                            raise gw_exc from exc
                         call_dur = max(0.0, self.clock.now_ms() - call_start_ms)
                         emit(
                             execution_id=call_exec_id,
@@ -656,26 +694,37 @@ class OrchestratorEngine:
                 )
 
         # Build outputs & prepare in-memory session writes before atomic commit
-        final_outputs: dict[str, Any] = {
-            out_name: _resolve_ref(src_ref) for out_name, src_ref in plan.output_bindings.items()
-        }
-        new_session_state = {
-            k: (list(v) if isinstance(v, list) else v) for k, v in snapshot.data.items()
-        }
-        for commit in plan.commits:
-            if plan.state[commit.target_state]["scope"] != "session":
-                continue
-            values_to_apply = [_resolve_ref(src_ref) for src_ref in commit.sources]
-            if commit.update_mode == "append":
-                existing = list(new_session_state.get(commit.target_state, []))
-                for item in values_to_apply:
-                    if isinstance(item, list):
-                        existing.extend(item)
-                    else:
-                        existing.append(item)
-                new_session_state[commit.target_state] = existing
-            else:
-                new_session_state[commit.target_state] = values_to_apply[-1]
+        try:
+            final_outputs: dict[str, Any] = {
+                out_name: _resolve_ref(src_ref)
+                for out_name, src_ref in plan.output_bindings.items()
+            }
+            new_session_state = {
+                k: (list(v) if isinstance(v, list) else v) for k, v in snapshot.data.items()
+            }
+            for commit in plan.commits:
+                if plan.state[commit.target_state]["scope"] != "session":
+                    continue
+                values_to_apply = [_resolve_ref(src_ref) for src_ref in commit.sources]
+                if commit.update_mode == "append":
+                    existing = list(new_session_state.get(commit.target_state, []))
+                    for item in values_to_apply:
+                        if isinstance(item, list):
+                            existing.extend(item)
+                        else:
+                            existing.append(item)
+                    new_session_state[commit.target_state] = existing
+                else:
+                    new_session_state[commit.target_state] = values_to_apply[-1]
+        except Exception as exc:
+            return finalize_non_success(
+                "failed",
+                {
+                    "error_type": type(exc).__name__,
+                    "message": redact_text(str(exc), extra_literals=self.secret_literals),
+                    "suggestion": "Check output bindings, commit sources, and input fields.",
+                },
+            )
 
         # Re-validate committed session state types before atomic commit (FIX-03).
         for state_key, state_val in new_session_state.items():
