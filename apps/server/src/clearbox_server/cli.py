@@ -138,6 +138,28 @@ def cmd_worker_info(_args: argparse.Namespace) -> int:
         workers.shutdown_all()
 
 
+def cmd_up(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from clearbox_server.app import DEFAULT_WEB_DIST, create_app
+
+    host = str(args.host)
+    port = int(args.port)
+    url = f"http://{host}:{port}/"
+    has_ui = (DEFAULT_WEB_DIST / "index.html").exists()
+    print(f"Clearbox Studio starting at {url} (db={args.db})", flush=True)
+    if not has_ui:
+        print(
+            "Warning: apps/web/dist/index.html not found. "
+            "Run 'pnpm --dir apps/web build' to enable the visual canvas UI.",
+            file=sys.stderr,
+            flush=True,
+        )
+    app = create_app(db_path=args.db)
+    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    return 0
+
+
 def cmd_trace_show(args: argparse.Namespace) -> int:
     db = LocalDatabase(args.db)
     try:
@@ -196,6 +218,13 @@ def build_parser() -> argparse.ArgumentParser:
         "info", help="Start native Worker and show PID/venv isolation info"
     )
     p_winfo.set_defaults(func=cmd_worker_info)
+
+    p_up = sub.add_parser("up", help="Start local Clearbox Studio server (127.0.0.1 only)")
+    p_up.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_up.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_up.add_argument("--db", default=".clearbox/clearbox.sqlite", help="SQLite DB path")
+    p_up.add_argument("--log-level", default="info")
+    p_up.set_defaults(func=cmd_up)
 
     p_trace = sub.add_parser("trace", help="Trace inspection utilities")
     trace_sub = p_trace.add_subparsers(dest="trace_cmd", required=True)

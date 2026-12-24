@@ -85,6 +85,8 @@ class RunResult:
     state_before: dict[str, Any] = field(default_factory=dict)
     state_after: dict[str, Any] = field(default_factory=dict)
     trace_events: list[dict[str, Any]] = field(default_factory=list)
+    binding_map: dict[str, dict[str, str]] = field(default_factory=dict)
+    ir_snapshot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +140,8 @@ class OrchestratorEngine:
         before_commit_hook: Callable[[], None] | None = None,
         after_node_hook: Callable[[str], None] | None = None,
         override_initial_snapshot: SessionSnapshot | None = None,
+        node_bindings: dict[str, str] | None = None,
+        ir_snapshot: dict[str, Any] | None = None,
     ) -> RunResult:
         run_id = f"run-{uuid.uuid4().hex[:12]}"
         root_exec_id = f"exec-{run_id}-root"
@@ -231,13 +235,122 @@ class OrchestratorEngine:
         logical_turn = snapshot.version + 1
         # Key provenance by emitting node_id so unconnected sibling nodes never mix (M2-10 prep).
         run_provenance_by_node: dict[str, list[dict[str, Any]]] = {}
+        node_exec_ids: dict[str, str] = {}
         run_state: dict[str, Any] = {
             k: v["initial"] for k, v in plan.state.items() if v.get("scope") == "run"
         }
         node_outputs: dict[str, dict[str, Any]] = {}
         dispatched_nodes: list[str] = []
         last_gateway_error: GatewayError | None = None
+        effective_node_bindings = dict(node_bindings or gateway.node_bindings)
+        resolved_binding_map: dict[str, dict[str, str]] = {}
 
+        # Resolve model.chat nodes to recording logical_node before dispatching (M2-01).
+        if gateway.recording is not None:
+            used_logical: dict[str, str] = {}
+            for pnode in plan.nodes:
+                if pnode.capability != "model.chat":
+                    continue
+                try:
+                    logical_name, binding_source = gateway.recording.resolve_logical_node(
+                        node_id=pnode.id,
+                        capability=pnode.capability,
+                        node_role=pnode.role,
+                        explicit_bindings=effective_node_bindings,
+                    )
+                except GatewayError as exc:
+                    cur_snap = snapshot
+                    return RunResult(
+                        run_id=run_id,
+                        status="failed",
+                        plan_hash=plan.plan_hash,
+                        session_id=session_id,
+                        initial_session_version=cur_snap.version,
+                        final_session_version=None,
+                        attempt=attempt,
+                        retry_of_run_id=retry_of_run_id,
+                        model_mode=gateway.mode,
+                        outbound_attempts=0,
+                        outputs=None,
+                        error=redact_value(
+                            {**exc.to_dict(), "node_id": pnode.id},
+                            extra_literals=self.secret_literals,
+                        ),
+                        dispatched_nodes=[],
+                        steps_used=0,
+                        duration_ms=max(0.0, self.clock.now_ms() - start_ms),
+                        captured_requests=[],
+                        state_before=redact_value(
+                            cur_snap.to_dict(), extra_literals=self.secret_literals
+                        ),
+                        state_after=redact_value(
+                            cur_snap.to_dict(), extra_literals=self.secret_literals
+                        ),
+                        trace_events=[],
+                        binding_map=resolved_binding_map,
+                        ir_snapshot=redact_value(ir_snapshot, extra_literals=self.secret_literals)
+                        if ir_snapshot is not None
+                        else None,
+                    )
+                if logical_name in used_logical and pnode.id not in effective_node_bindings:
+                    cur_snap = snapshot
+                    err_payload = {
+                        "error_type": "recording_binding_ambiguous",
+                        "node_id": pnode.id,
+                        "message": (
+                            f"Both {used_logical[logical_name]!r} and {pnode.id!r} resolve to "
+                            f"logical_node {logical_name!r}. Bind each node explicitly before running."
+                        ),
+                        "first_diff": {
+                            "path": "$.logical_node",
+                            "expected": gateway.recording.logical_nodes_by_capability(
+                                pnode.capability
+                            ),
+                            "actual": pnode.id,
+                            "reason": "binding_collision",
+                        },
+                        "suggestion": "Select distinct logical_node bindings for each model node.",
+                    }
+                    return RunResult(
+                        run_id=run_id,
+                        status="failed",
+                        plan_hash=plan.plan_hash,
+                        session_id=session_id,
+                        initial_session_version=cur_snap.version,
+                        final_session_version=None,
+                        attempt=attempt,
+                        retry_of_run_id=retry_of_run_id,
+                        model_mode=gateway.mode,
+                        outbound_attempts=0,
+                        outputs=None,
+                        error=redact_value(err_payload, extra_literals=self.secret_literals),
+                        dispatched_nodes=[],
+                        steps_used=0,
+                        duration_ms=max(0.0, self.clock.now_ms() - start_ms),
+                        captured_requests=[],
+                        state_before=redact_value(
+                            cur_snap.to_dict(), extra_literals=self.secret_literals
+                        ),
+                        state_after=redact_value(
+                            cur_snap.to_dict(), extra_literals=self.secret_literals
+                        ),
+                        trace_events=[],
+                        binding_map=resolved_binding_map,
+                        ir_snapshot=redact_value(ir_snapshot, extra_literals=self.secret_literals)
+                        if ir_snapshot is not None
+                        else None,
+                    )
+                used_logical[logical_name] = pnode.id
+                resolved_binding_map[pnode.id] = {
+                    "logical_node": logical_name,
+                    "binding_source": binding_source,
+                }
+
+        safe_ir_snapshot = (
+            redact_value(ir_snapshot, extra_literals=self.secret_literals)
+            if ir_snapshot is not None
+            else None
+        )
         self.db.create_run(
             run_id=run_id,
             project_id=project_id,
@@ -249,6 +362,9 @@ class OrchestratorEngine:
             inputs=effective_inputs,
             attempt=attempt,
             retry_of_run_id=retry_of_run_id,
+            ir_snapshot=safe_ir_snapshot,
+            plan_snapshot=plan.to_dict(),
+            binding_map=resolved_binding_map,
         )
         inputs = effective_inputs
         self.db.mark_run_running(run_id)
@@ -346,6 +462,10 @@ class OrchestratorEngine:
                         "payload": fin_payload,
                     }
                 )
+            safe_captured = redact_value(
+                list(gateway.captured_requests), extra_literals=self.secret_literals
+            )
+            self.db.save_run_captured_requests(run_id, safe_captured)
             return RunResult(
                 run_id=run_id,
                 status=status,
@@ -362,12 +482,12 @@ class OrchestratorEngine:
                 dispatched_nodes=dispatched_nodes,
                 steps_used=steps_used,
                 duration_ms=max(decision_dur, self.clock.now_ms() - start_ms),
-                captured_requests=redact_value(
-                    list(gateway.captured_requests), extra_literals=self.secret_literals
-                ),
+                captured_requests=safe_captured,
                 state_before=redact_value(snapshot.to_dict(), extra_literals=self.secret_literals),
                 state_after=redact_value(after_snap.to_dict(), extra_literals=self.secret_literals),
                 trace_events=trace_events,
+                binding_map=resolved_binding_map,
+                ir_snapshot=safe_ir_snapshot,
             )
 
         def _resolve_ref(ref: str) -> Any:
@@ -419,6 +539,7 @@ class OrchestratorEngine:
             steps_used += 1
             dispatched_nodes.append(node.id)
             node_exec_id = f"exec-{run_id}-{node.id}-{steps_used}"
+            node_exec_ids[node.id] = node_exec_id
             node_start_ms = self.clock.now_ms()
 
             # Build node inputs strictly from ExecutionPlan bindings
@@ -465,9 +586,65 @@ class OrchestratorEngine:
                     nonlocal steps_used, last_gateway_error
                     if method == "trace/emit":
                         if params.get("event_type") == "provenance.recorded":
-                            run_provenance_by_node.setdefault(current_node.id, []).extend(
-                                list(params.get("clearbox.source_map") or [])
+                            enriched: list[dict[str, Any]] = []
+                            history_idx = 0
+                            hist_binding = next(
+                                (b for b in current_node.input_bindings if b.port == "history"),
+                                None,
                             )
+                            q_binding = next(
+                                (b for b in current_node.input_bindings if b.port == "question"),
+                                None,
+                            )
+                            nmap = plan.node_map()
+                            for raw_entry in list(params.get("clearbox.source_map") or []):
+                                item = dict(raw_entry)
+                                sk = item.get("source_kind")
+                                if sk == "system_prompt":
+                                    item["origin_node_id"] = current_node.id
+                                    item["origin_execution_id"] = current_node_exec_id
+                                    item["origin_field"] = "config.system"
+                                elif sk == "history_message":
+                                    if hist_binding is not None:
+                                        if hist_binding.source_kind == "node":
+                                            up_id = hist_binding.source_ref.split(".", 1)[0]
+                                            item["origin_node_id"] = up_id
+                                            item["origin_execution_id"] = node_exec_ids.get(up_id)
+                                            up_node = nmap.get(up_id)
+                                            if up_node is not None and up_node.read_bindings:
+                                                st_key = next(
+                                                    iter(up_node.read_bindings.values()), None
+                                                )
+                                                if st_key:
+                                                    item["origin_state_key"] = st_key
+                                                    st_list = snapshot.data.get(st_key)
+                                                    if isinstance(
+                                                        st_list, list
+                                                    ) and history_idx < len(st_list):
+                                                        orig_msg = st_list[history_idx]
+                                                        if isinstance(orig_msg, dict):
+                                                            item["origin_role"] = orig_msg.get(
+                                                                "role"
+                                                            )
+                                        elif hist_binding.source_kind == "state":
+                                            item["origin_node_id"] = "$state"
+                                            item["origin_state_key"] = hist_binding.source_ref
+                                    item["session_version"] = snapshot.version
+                                    item["history_index"] = history_idx
+                                    history_idx += 1
+                                elif sk == "user_input" and q_binding is not None:
+                                    if q_binding.source_kind == "input":
+                                        item["origin_node_id"] = "$input"
+                                        item["origin_port"] = q_binding.source_ref
+                                    elif q_binding.source_kind == "node":
+                                        item["origin_node_id"] = q_binding.source_ref.split(".", 1)[
+                                            0
+                                        ]
+                                        item["origin_port"] = q_binding.source_ref.split(".", 1)[1]
+                                    item["origin_execution_id"] = current_node_exec_id
+                                enriched.append(item)
+                            run_provenance_by_node.setdefault(current_node.id, []).extend(enriched)
+                            params = {**params, "clearbox.source_map": enriched}
                         emit(
                             execution_id=f"exec-{run_id}-ev-{uuid.uuid4().hex[:6]}",
                             parent_execution_id=current_node_exec_id,
@@ -488,6 +665,10 @@ class OrchestratorEngine:
                         call_start_ms = self.clock.now_ms()
                         chat_params = dict(params)
                         chat_params["turn"] = logical_turn
+                        resolved_info = resolved_binding_map.get(current_node.id)
+                        if resolved_info is not None:
+                            chat_params["logical_node"] = resolved_info["logical_node"]
+                            chat_params["binding_source"] = resolved_info["binding_source"]
                         if not chat_params.get("provenance"):
                             upstream = plan.upstream_nodes(current_node.id)
                             linked_prov: list[dict[str, Any]] = []
@@ -831,6 +1012,10 @@ class OrchestratorEngine:
         after_snap = self.db.get_session(
             snapshot.project_id, snapshot.session_id, initial_defaults=initial_defaults
         )
+        safe_captured = redact_value(
+            list(gateway.captured_requests), extra_literals=self.secret_literals
+        )
+        self.db.save_run_captured_requests(run_id, safe_captured)
         return RunResult(
             run_id=run_id,
             status="succeeded",
@@ -847,10 +1032,10 @@ class OrchestratorEngine:
             dispatched_nodes=dispatched_nodes,
             steps_used=steps_used,
             duration_ms=total_dur,
-            captured_requests=redact_value(
-                list(gateway.captured_requests), extra_literals=self.secret_literals
-            ),
+            captured_requests=safe_captured,
             state_before=redact_value(snapshot.to_dict(), extra_literals=self.secret_literals),
             state_after=redact_value(after_snap.to_dict(), extra_literals=self.secret_literals),
             trace_events=self.db.get_trace_events(run_id),
+            binding_map=resolved_binding_map,
+            ir_snapshot=safe_ir_snapshot,
         )

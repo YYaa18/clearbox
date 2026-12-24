@@ -28,3 +28,4 @@
 6. [执行计划和状态提交](0006-execution-plan-and-state.md)
 7. [请求来源与精确回放](0007-request-replay.md)
 8. [独立项目导出](0008-portable-export.md)
+9. [画布工作台直接编辑 Agent IR 与运行快照](0009-canvas-ir-studio-and-binding.md)

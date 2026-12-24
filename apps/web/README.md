@@ -1,13 +1,29 @@
-# apps/web：前端
+# apps/web：Clearbox 可视化画布工作台
 
-**职责**：画布（拖拽、连线、类型着色、积木展开）、由 JSON Schema 自动生成的配置表单、课程引擎界面、透明面板（追踪时间线、Prompt 透视、X 光模式、成本）、代码视图。
+基于 React 19、`@xyflow/react`、Zustand 与 Tailwind CSS v4 构建的本地优先可视化 Agent 实验台。
 
-**边界**
-- 只通过 HTTP / WebSocket 与 `apps/server` 通信
-- 画布状态只用 Agent IR 表达（ARCH-1）
-- 不依赖任何 Agent 框架
-- 所有界面文案走 i18n，中英双语
+## 核心约束
 
-**里程碑**：M2 基础画布、第一课与请求来源 · M3 前五课和完整追踪 · M4 代码视图 · M5 实现切换 · M6 全量复验
+- 画布状态即 `clearbox/v1` Agent IR（`ARCH-1`），无私有执行图或隐藏状态。
+- 所有运行、校验、绑定解析与快照查询均通过同源 `/api/*` 与 `apps/server` 通信。
+- 不依赖任何 Agent 框架（`ARCH-4`）。
+- 全部界面文案走 `src/i18n/messages.ts`，中英双语同步维护（`DOD-03`）。
 
-**技术栈**：见 [MVP 方案第 5 节](../../docs/product/mvp-plan.md#5-简化版技术架构本地优先)
+## 命令
+
+```bash
+# 安装依赖
+pnpm --dir apps/web install
+
+# 构建静态产物（供 clearbox up 托管于 http://127.0.0.1:8765/）
+pnpm --dir apps/web build
+
+# 运行前端单元测试
+pnpm --dir apps/web test
+
+# 本地开发热更新（代理 /api 到 127.0.0.1:8765）
+pnpm --dir apps/web dev
+
+# 生产依赖漏洞审计
+pnpm --dir apps/web audit --prod
+```

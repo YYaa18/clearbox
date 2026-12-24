@@ -1,0 +1,195 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  --cb-bg-canvas: #f5f7fa;
+  --cb-bg-surface: #ffffff;
+  --cb-bg-subtle: #eff2f6;
+  --cb-border: #dce2ec;
+  --cb-border-strong: #c4cedd;
+  --cb-text: #141824;
+  --cb-text-muted: #525d73;
+  --cb-accent: #1e56f5;
+  --cb-accent-hover: #1542c4;
+  --cb-accent-soft: #edf2ff;
+  --cb-ok: #0f766e;
+  --cb-ok-soft: #ecfdf5;
+  --cb-ok-border: #99e2d6;
+  --cb-warn: #b45309;
+  --cb-warn-soft: #fffbeb;
+  --cb-warn-border: #f3d28a;
+  --cb-err: #be123c;
+  --cb-err-soft: #fff1f2;
+  --cb-err-border: #f4b7c6;
+  --cb-font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --cb-font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--cb-bg-canvas);
+    color: var(--cb-text);
+    font-family: var(--cb-font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="tab"]:focus-visible {
+    outline: 2px solid var(--cb-accent);
+    outline-offset: 2px;
+  }
+}
+
+.cb-skip-link:where(:not(:focus-within, :active)) {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
+.cb-skip-link:focus {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 100;
+  background: var(--cb-accent);
+  color: #ffffff;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+
+.cb-btn-transition {
+  transition-property: background-color, border-color, color, box-shadow;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Native accessible range slider styled per Modern Web Guidance */
+input[type="range"].cb-slider {
+  --slider-track-size: 6px;
+  --slider-thumb-size: 18px;
+  --slider-fill-color: var(--cb-accent);
+  --slider-track-color: #d6dde8;
+  --attr-min: 0;
+  --attr-max: 2;
+  --control-value: 0;
+  --slider-progress: calc(
+    ((var(--control-value) - var(--attr-min)) / (var(--attr-max) - var(--attr-min))) * 100%
+  );
+  appearance: none;
+  inline-size: 100%;
+  block-size: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].cb-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+input[type="range"].cb-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  background: var(--slider-fill-color);
+  box-shadow: 0 1px 4px rgb(20 24 36 / 0.22);
+}
+
+input[type="range"].cb-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--slider-track-color);
+}
+
+input[type="range"].cb-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: 999px;
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].cb-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  background: var(--slider-fill-color);
+  box-shadow: 0 1px 4px rgb(20 24 36 / 0.22);
+}
+
+/* Native dialog scroll containment */
+dialog.cb-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.cb-dialog::backdrop {
+  background: rgb(20 24 36 / 0.42);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Active tab underline using border (visible in forced-colors mode) */
+[role="tab"].cb-tab {
+  position: relative;
+}
+
+[role="tab"].cb-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--cb-accent);
+}
+
+/* React Flow polish */
+.react-flow__node:focus-visible {
+  outline: 2px solid var(--cb-accent);
+  outline-offset: 4px;
+  border-radius: 10px;
+}
+
+.react-flow__edge-text {
+  font-family: var(--cb-font-mono);
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
