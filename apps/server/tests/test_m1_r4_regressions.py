@@ -55,6 +55,27 @@ def test_r4_3_1_long_write_lock_returns_terminal_and_recovers_after_unlock(
     rec = RecordingBook.from_file(F01_REC)
     base_plan = compile_agent_ir(load_agent_ir_file(F01_IR))
 
+    class _HybridClock:
+        """Pauses at 0.0 during Worker setup/nodes, then tracks real wall time once armed."""
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._origin_ms: float | None = None
+
+        def arm(self) -> None:
+            with self._lock:
+                self._origin_ms = time.monotonic() * 1000.0
+
+        def disarm(self) -> None:
+            with self._lock:
+                self._origin_ms = None
+
+        def now_ms(self) -> float:
+            with self._lock:
+                if self._origin_ms is None:
+                    return 0.0
+                return max(0.0, time.monotonic() * 1000.0 - self._origin_ms)
+
     def _hold_lock(duration_s: float, ready: threading.Event, release: threading.Event) -> None:
         conn = sqlite3.connect(str(db_path), isolation_level=None)
         conn.execute("BEGIN IMMEDIATE")
@@ -66,7 +87,7 @@ def test_r4_3_1_long_write_lock_returns_terminal_and_recovers_after_unlock(
             conn.close()
 
     try:
-        # Prepare A1 (version 1) on both sessions
+        # Prepare A1 (version 1) on all three sessions
         eng = OrchestratorEngine(db=db, workers=isolated_workers)
         for sid in ("LL_TO", "LL_CANCEL", "LL_SHORT"):
             a1 = eng.run(
@@ -77,30 +98,54 @@ def test_r4_3_1_long_write_lock_returns_terminal_and_recovers_after_unlock(
             )
             assert a1.status == "succeeded" and a1.final_session_version == 1
 
-        # Case 1: 100ms timeout while lock held 6s (must NOT raise OperationalError or hang 5s!)
+        # Case 1: 100ms timeout while lock held 6s (must NOT raise OperationalError or hang 5s!).
+        # Use _HybridClock so slow CI Worker IPC never exhausts timeout_ms=100 before _lock1.
         d_to = dump_agent_ir(load_agent_ir_file(F01_IR))
         d_to["spec"]["limits"]["timeout_ms"] = 100
         plan_to = compile_agent_ir(load_agent_ir(yaml.safe_dump(d_to, allow_unicode=True)))
 
-        ready1, release1 = threading.Event(), threading.Event()
+        clock_to = _HybridClock()
+        eng_to = OrchestratorEngine(db=db, workers=isolated_workers, clock=clock_to)
+        ready1, release1, hook1_entered = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
         t1 = threading.Thread(target=_hold_lock, args=(6.0, ready1, release1))
+        t1_started = False
+        lock1_t0 = [0.0]
 
         def _lock1() -> None:
+            nonlocal t1_started
+            hook1_entered.set()
             t1.start()
-            ready1.wait(timeout=2.0)
+            t1_started = True
+            assert ready1.wait(timeout=2.0), "t1 failed to acquire BEGIN IMMEDIATE within 2.0s"
+            lock1_t0[0] = time.monotonic()
+            clock_to.arm()
 
-        t0 = time.monotonic()
-        res_to = eng.run(
-            plan=plan_to,
-            inputs={"question": "我叫什么？"},
-            gateway=ModelGateway(mode="replay", recording=rec, branch="A"),
-            session_id="LL_TO",
-            before_commit_hook=_lock1,
+        try:
+            res_to = eng_to.run(
+                plan=plan_to,
+                inputs={"question": "我叫什么？"},
+                gateway=ModelGateway(mode="replay", recording=rec, branch="A"),
+                session_id="LL_TO",
+                before_commit_hook=_lock1,
+            )
+        finally:
+            release1.set()
+            if t1_started:
+                t1.join(timeout=2.0)
+
+        assert hook1_entered.is_set(), (
+            f"before_commit_hook _lock1 was never entered "
+            f"(status={res_to.status}, error={res_to.error})"
         )
-        wall_to = (time.monotonic() - t0) * 1000.0
-        release1.set()
-        t1.join(timeout=2.0)
-
+        assert t1_started and ready1.is_set(), (
+            f"lock thread t1 did not acquire SQLite write lock "
+            f"(started={t1_started}, ready={ready1.is_set()}, status={res_to.status}, error={res_to.error})"
+        )
+        wall_to = (time.monotonic() - lock1_t0[0]) * 1000.0
         assert res_to.status == "timed_out"
         assert res_to.final_session_version is None
         assert wall_to < 2500.0, f"Long lock waited too long: {wall_to:.1f}ms"
@@ -111,49 +156,97 @@ def test_r4_3_1_long_write_lock_returns_terminal_and_recovers_after_unlock(
         plan_c = compile_agent_ir(load_agent_ir(yaml.safe_dump(d_c, allow_unicode=True)))
 
         cancel_ev = threading.Event()
-        ready2, release2 = threading.Event(), threading.Event()
+        ready2, release2, hook2_entered = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
         t2 = threading.Thread(target=_hold_lock, args=(6.0, ready2, release2))
+        t2_started = False
+        cancel_timer: threading.Timer | None = None
+        lock2_t0 = [0.0]
 
         def _lock2() -> None:
+            nonlocal t2_started, cancel_timer
+            hook2_entered.set()
             t2.start()
-            ready2.wait(timeout=2.0)
-            threading.Timer(0.07, cancel_ev.set).start()
+            t2_started = True
+            assert ready2.wait(timeout=2.0), "t2 failed to acquire BEGIN IMMEDIATE within 2.0s"
+            lock2_t0[0] = time.monotonic()
+            cancel_timer = threading.Timer(0.07, cancel_ev.set)
+            cancel_timer.start()
 
-        t0_c = time.monotonic()
-        res_c = eng.run(
-            plan=plan_c,
-            inputs={"question": "我叫什么？"},
-            gateway=ModelGateway(mode="replay", recording=rec, branch="A"),
-            session_id="LL_CANCEL",
-            cancel_event=cancel_ev,
-            before_commit_hook=_lock2,
+        try:
+            res_c = eng.run(
+                plan=plan_c,
+                inputs={"question": "我叫什么？"},
+                gateway=ModelGateway(mode="replay", recording=rec, branch="A"),
+                session_id="LL_CANCEL",
+                cancel_event=cancel_ev,
+                before_commit_hook=_lock2,
+            )
+        finally:
+            if cancel_timer is not None:
+                cancel_timer.cancel()
+            release2.set()
+            if t2_started:
+                t2.join(timeout=2.0)
+
+        assert hook2_entered.is_set(), (
+            f"before_commit_hook _lock2 was never entered "
+            f"(status={res_c.status}, error={res_c.error})"
         )
-        wall_c = (time.monotonic() - t0_c) * 1000.0
-        release2.set()
-        t2.join(timeout=2.0)
-
+        assert t2_started and ready2.is_set(), (
+            f"lock thread t2 did not acquire SQLite write lock "
+            f"(started={t2_started}, ready={ready2.is_set()}, status={res_c.status}, error={res_c.error})"
+        )
+        wall_c = (time.monotonic() - lock2_t0[0]) * 1000.0
         assert res_c.status == "cancelled"
         assert res_c.final_session_version is None
         assert wall_c < 2500.0, f"Cancel waited too long: {wall_c:.1f}ms"
 
         # Case 3: Short 60ms lock release succeeds cleanly
-        ready3, release3 = threading.Event(), threading.Event()
+        ready3, release3, hook3_entered = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
         t3 = threading.Thread(target=_hold_lock, args=(6.0, ready3, release3))
+        t3_started = False
+        release_timer: threading.Timer | None = None
 
         def _lock3() -> None:
+            nonlocal t3_started, release_timer
+            hook3_entered.set()
             t3.start()
-            ready3.wait(timeout=2.0)
-            threading.Timer(0.06, release3.set).start()
+            t3_started = True
+            assert ready3.wait(timeout=2.0), "t3 failed to acquire BEGIN IMMEDIATE within 2.0s"
+            release_timer = threading.Timer(0.06, release3.set)
+            release_timer.start()
 
-        res_ok = eng.run(
-            plan=plan_c,
-            inputs={"question": "我叫什么？"},
-            gateway=ModelGateway(mode="replay", recording=rec, branch="A"),
-            session_id="LL_SHORT",
-            before_commit_hook=_lock3,
+        try:
+            res_ok = eng.run(
+                plan=plan_c,
+                inputs={"question": "我叫什么？"},
+                gateway=ModelGateway(mode="replay", recording=rec, branch="A"),
+                session_id="LL_SHORT",
+                before_commit_hook=_lock3,
+            )
+        finally:
+            if release_timer is not None:
+                release_timer.cancel()
+            release3.set()
+            if t3_started:
+                t3.join(timeout=2.0)
+
+        assert hook3_entered.is_set(), (
+            f"before_commit_hook _lock3 was never entered "
+            f"(status={res_ok.status}, error={res_ok.error})"
         )
-        release3.set()
-        t3.join(timeout=2.0)
+        assert t3_started and ready3.is_set(), (
+            f"lock thread t3 did not acquire SQLite write lock "
+            f"(started={t3_started}, ready={ready3.is_set()}, status={res_ok.status}, error={res_ok.error})"
+        )
         assert res_ok.status == "succeeded"
         assert res_ok.final_session_version == 2
     finally:

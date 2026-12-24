@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import hashlib
 import json
+import os
+import re
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -56,6 +62,17 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+
+
+def _pending_spool_filename(run_id: str) -> str:
+    """Return a collision-free, path-safe spool filename for one run_id."""
+    if _SAFE_RUN_ID_RE.fullmatch(run_id) and not run_id.startswith("h-"):
+        return f"{run_id}.json"
+    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    return f"h-{digest}.json"
+
+
 class LocalDatabase:
     """Single SQLite database holding sessions, runs, and traces for local-first MVP."""
 
@@ -67,8 +84,8 @@ class LocalDatabase:
         self._secret_literals = secret_literals
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
-        self._pending_path: Path | None = (
-            Path(f"{self.db_path}.pending-finals.jsonl") if self.db_path != ":memory:" else None
+        self._pending_dir: Path | None = (
+            Path(f"{self.db_path}.pending-finals") if self.db_path != ":memory:" else None
         )
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
@@ -217,40 +234,82 @@ class LocalDatabase:
             self._conn.execute("PRAGMA busy_timeout=5000")
 
     def _spool_pending_final(self, rec: dict[str, Any]) -> None:
-        if self._pending_path is None:
+        """Atomically persist one immutable per-run spool file (multi-connection & multi-process safe)."""
+        if self._pending_dir is None:
             return
         safe_rec = self._redact(rec)
-        with self._pending_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(safe_rec, ensure_ascii=False) + "\n")
-            fh.flush()
+        payload = json.dumps(safe_rec, ensure_ascii=False)
+        target = self._pending_dir / _pending_spool_filename(str(rec["run_id"]))
+        for attempt in range(2):
+            self._pending_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = (
+                self._pending_dir
+                / f".{target.name}.tmp-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex}"
+            )
+            try:
+                with tmp_path.open("w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except FileNotFoundError:
+                tmp_path.unlink(missing_ok=True)
+                if attempt == 0:
+                    continue
+                raise
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            try:
+                # Atomically publish without replacing an earlier terminal record for the same run.
+                os.link(tmp_path, target)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                if exc.errno in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EXDEV):
+                    if not target.exists():
+                        os.replace(tmp_path, target)
+                else:
+                    raise
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            if hasattr(os, "O_RDONLY"):
+                with contextlib.suppress(OSError):
+                    dir_fd = os.open(str(self._pending_dir), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+            return
 
     def flush_pending_finals(self) -> int:
-        """Idempotently replay any deferred terminal records once SQLite write lock clears."""
-        if self._pending_path is None or not self._pending_path.exists():
+        """Idempotently replay per-run deferred terminal records once SQLite write lock clears.
+
+        Each run owns its own immutable file under ``<db>.pending-finals/``, so concurrent
+        readers/flushers can never overwrite or unlink another run's pending final.
+        """
+        if self._pending_dir is None or not self._pending_dir.exists():
             return 0
         with self._lock:
-            if not self._pending_path.exists():
+            if not self._pending_dir.exists():
                 return 0
-            raw_lines = [
-                line
-                for line in self._pending_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            if not raw_lines:
-                self._pending_path.unlink(missing_ok=True)
+            try:
+                entries = sorted(self._pending_dir.glob("*.json"))
+            except FileNotFoundError:
                 return 0
-            remaining: list[str] = []
             flushed = 0
-            for line in raw_lines:
-                rec = json.loads(line)
+            for entry in entries:
+                try:
+                    raw = entry.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    # Another connection or process already applied and removed this file.
+                    continue
+                rec = json.loads(raw)
                 if self._apply_terminal_record(rec):
+                    entry.unlink(missing_ok=True)
                     flushed += 1
                 else:
-                    remaining.append(line)
-            if remaining:
-                self._pending_path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
-            else:
-                self._pending_path.unlink(missing_ok=True)
+                    # Write lock is still held; leave all pending files intact and return promptly.
+                    break
             return flushed
 
     def finish_run_with_event(
