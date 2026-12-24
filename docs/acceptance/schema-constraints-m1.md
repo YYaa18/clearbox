@@ -26,4 +26,8 @@
 | 编译阶段校验 `capability` 存在性 | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_UNKNOWN_CAPABILITY` / `$.spec.nodes[0].capability` |
 | 编译阶段校验 `capability` 与 `impl` 匹配 | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_CAPABILITY_IMPL_MISMATCH` / `$.spec.nodes[0].impl` |
 | 编译阶段校验插件 `config_schema` | `fixtures/f01/agent.clearbox.yaml` | `test_fix03_read_and_edge_conflict_and_state_initial_type` | `IR_INVALID_CONFIG` / `$.spec.nodes[2].config.temperature` |
-| `update=replace` 单源且类型精确匹配 | `fixtures/f01/agent.clearbox.yaml` | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_INVALID_COMMIT` / `IR_TYPE_MISMATCH` |
+| `update=replace` 单源且类型精确匹配 | `test_r4_3_6_schema_replace_positive_and_bounds`（单源 `prompt.messages → messages`） | `test_r3_3_2_compile_rejects_replace_mismatch_unknown_cap_and_cap_impl_mismatch` | `IR_INVALID_COMMIT` / `IR_TYPE_MISMATCH` |
+| `metadata.name` 必填非空（`minLength: 1`） | `fixtures/f01/agent.clearbox.yaml` | `test_r4_3_6_schema_replace_positive_and_bounds`（`name: ""`） | `IR_SCHEMA_ERROR` / `$.metadata.name` |
+| `limits.max_steps` 正整数（`minimum: 1`） | `fixtures/f01/agent.clearbox.yaml` | `test_r4_3_6_schema_replace_positive_and_bounds`（`max_steps: 0`） | `IR_SCHEMA_ERROR` / `$.spec.limits.max_steps` |
+| `limits.timeout_ms` 正整数（`minimum: 1`） | `fixtures/f01/agent.clearbox.yaml` | `test_r4_3_6_schema_replace_positive_and_bounds`（`timeout_ms: 0`） | `IR_SCHEMA_ERROR` / `$.spec.limits.timeout_ms` |
+| 输入直连输出（`$input.x → $output.y`） | `test_r4_3_2_input_to_output_passthrough_validate_run_export` | `test_f02_all_invalid_variants`（类型不匹配） | `validate`/`run`/`export` 三端一致 |

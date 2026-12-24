@@ -67,9 +67,13 @@ class LocalDatabase:
         self._secret_literals = secret_literals
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        self._pending_path: Path | None = (
+            Path(f"{self.db_path}.pending-finals.jsonl") if self.db_path != ":memory:" else None
+        )
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
+        self.flush_pending_finals()
 
     def close(self) -> None:
         with self._lock:
@@ -135,12 +139,156 @@ class LocalDatabase:
 
     # --- Session operations ---
 
+    def _apply_terminal_record(self, rec: dict[str, Any]) -> bool:
+        """Apply one terminal record + single run.finished event idempotently.
+
+        Returns True if persisted or already terminal; False if SQLite is still locked.
+        """
+        run_id = str(rec["run_id"])
+        status = str(rec["status"])
+        error_json = (
+            json.dumps(self._redact(rec["error"]), ensure_ascii=False)
+            if rec.get("error") is not None
+            else None
+        )
+        ended_at = str(rec.get("ended_at") or _utc_now_iso())
+        duration_ms = max(0.0, float(rec.get("duration_ms", 0.0)))
+        fin_event = rec.get("finished_event")
+
+        self._conn.execute("PRAGMA busy_timeout=20")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT status FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is not None and row["status"] in ("queued", "running"):
+                self._conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?, error_json = ?, ended_at = ?, duration_ms = ?
+                    WHERE run_id = ? AND status IN ('queued', 'running')
+                    """,
+                    (status, error_json, ended_at, duration_ms, run_id),
+                )
+            if isinstance(fin_event, dict):
+                already = self._conn.execute(
+                    "SELECT 1 FROM trace_events WHERE run_id = ? AND event_type = 'run.finished' LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if already is None:
+                    max_seq_row = self._conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS m FROM trace_events WHERE run_id = ?",
+                        (run_id,),
+                    ).fetchone()
+                    next_seq = int(max_seq_row["m"]) + 1 if max_seq_row is not None else 1
+                    safe_payload = self._redact(fin_event.get("payload") or {})
+                    self._conn.execute(
+                        """
+                        INSERT INTO trace_events (
+                            run_id, seq, execution_id, parent_execution_id, event_type,
+                            status, node_id, timestamp, duration_ms, payload_json
+                        ) VALUES (?, ?, ?, ?, 'run.finished', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            next_seq,
+                            str(fin_event["execution_id"]),
+                            fin_event.get("parent_execution_id"),
+                            status,
+                            fin_event.get("node_id"),
+                            str(fin_event.get("timestamp") or ended_at),
+                            duration_ms,
+                            json.dumps(safe_payload, ensure_ascii=False),
+                        ),
+                    )
+            self._conn.execute("COMMIT")
+            return True
+        except sqlite3.OperationalError as exc:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                return False
+            raise
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._conn.execute("PRAGMA busy_timeout=5000")
+
+    def _spool_pending_final(self, rec: dict[str, Any]) -> None:
+        if self._pending_path is None:
+            return
+        safe_rec = self._redact(rec)
+        with self._pending_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(safe_rec, ensure_ascii=False) + "\n")
+            fh.flush()
+
+    def flush_pending_finals(self) -> int:
+        """Idempotently replay any deferred terminal records once SQLite write lock clears."""
+        if self._pending_path is None or not self._pending_path.exists():
+            return 0
+        with self._lock:
+            if not self._pending_path.exists():
+                return 0
+            raw_lines = [
+                line
+                for line in self._pending_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            if not raw_lines:
+                self._pending_path.unlink(missing_ok=True)
+                return 0
+            remaining: list[str] = []
+            flushed = 0
+            for line in raw_lines:
+                rec = json.loads(line)
+                if self._apply_terminal_record(rec):
+                    flushed += 1
+                else:
+                    remaining.append(line)
+            if remaining:
+                self._pending_path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+            else:
+                self._pending_path.unlink(missing_ok=True)
+            return flushed
+
+    def finish_run_with_event(
+        self,
+        *,
+        run_id: str,
+        status: str,
+        error: dict[str, Any] | None,
+        duration_ms: float,
+        finished_event: dict[str, Any],
+        ended_at: str | None = None,
+    ) -> bool:
+        """Atomically persist non-success terminal status + single run.finished event.
+
+        If the DB write lock is still held, spools to sidecar JSONL for idempotent recovery
+        instead of blocking for busy_timeout or raising OperationalError.
+        """
+        rec = {
+            "run_id": run_id,
+            "status": status,
+            "error": self._redact(error) if error is not None else None,
+            "duration_ms": max(0.0, float(duration_ms)),
+            "ended_at": ended_at or _utc_now_iso(),
+            "finished_event": finished_event,
+        }
+        with self._lock:
+            persisted = self._apply_terminal_record(rec)
+            if not persisted:
+                self._spool_pending_final(rec)
+            return persisted
+
     def get_session(
         self,
         project_id: str,
         session_id: str,
         initial_defaults: dict[str, Any] | None = None,
     ) -> SessionSnapshot:
+        self.flush_pending_finals()
         with self._lock:
             row = self._conn.execute(
                 "SELECT version, state_json FROM sessions WHERE project_id = ? AND session_id = ?",
@@ -359,6 +507,7 @@ class LocalDatabase:
                 self._conn.execute("PRAGMA busy_timeout=5000")
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
+        self.flush_pending_finals()
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
@@ -437,6 +586,7 @@ class LocalDatabase:
         }
 
     def get_trace_events(self, run_id: str) -> list[dict[str, Any]]:
+        self.flush_pending_finals()
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM trace_events WHERE run_id = ? ORDER BY seq ASC",

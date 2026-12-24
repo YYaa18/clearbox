@@ -96,7 +96,10 @@ def export_minimal_python(
     output_entries = []
     for out_key, out_ref in plan.output_bindings.items():
         owner, port = out_ref.split(".", 1)
-        output_entries.append(f"{out_key!r}: out_{var_map[owner]}[{port!r}]")
+        if owner == "$input":
+            output_entries.append(f"{out_key!r}: inputs[{port!r}]")
+        else:
+            output_entries.append(f"{out_key!r}: out_{var_map[owner]}[{port!r}]")
     output_lines = [f"    outputs = {{ {', '.join(output_entries)} }}"]
 
     commit_lines: list[str] = []
@@ -175,12 +178,17 @@ def _strict_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def _validate_response(resp: dict[str, Any]) -> None:
+def _validate_response(resp: Any) -> dict[str, Any]:
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"invalid_response: response must be an object, got {{type(resp).__name__}}")
     msg = resp.get("message")
     if not isinstance(msg, dict) or msg.get("role") != "assistant":
         raise RuntimeError("invalid_response: message must be an object with role='assistant'")
     content = msg.get("content")
-    if not isinstance(content, (str, list)):
+    if isinstance(content, list):
+        if not all(isinstance(item, dict) for item in content):
+            raise RuntimeError("invalid_response: message.content list elements must be objects")
+    elif not isinstance(content, str):
         raise RuntimeError(f"invalid_response: message.content must be str or list, got {{type(content).__name__}}")
     fr = resp.get("finish_reasons")
     if fr is not None and (not isinstance(fr, list) or not all(isinstance(r, str) for r in fr)):
@@ -194,6 +202,7 @@ def _validate_response(resp: dict[str, Any]) -> None:
                 val = usage[uk]
                 if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                     raise RuntimeError(f"invalid_response: {{uk}} must be non-negative int")
+    return dict(resp)
 
 
 def run_once(
@@ -245,21 +254,27 @@ def run_once(
             raise RuntimeError(
                 f"Replay miss: no entry for logical_node={{logical_node!r}}, branch={{branch!r}}"
             )
-        turn_cands = [e for e in candidates if e.get("turn") == turn]
+        for e in candidates:
+            tv = e.get("turn")
+            if tv is not None and (isinstance(tv, bool) or not isinstance(tv, int)):
+                raise RuntimeError(f"invalid_index_type: recording 'turn' must be int, got {{tv!r}}")
+        turn_cands = [e for e in candidates if type(e.get("turn")) is int and e.get("turn") == turn]
         if not turn_cands:
             raise RuntimeError(
                 f"Replay miss: no entry for logical_node={{logical_node!r}}, turn={{turn}}"
             )
-        idx_cands = [e for e in turn_cands if e.get("call_index") == call_index]
+        for e in turn_cands:
+            cv = e.get("call_index")
+            if cv is not None and (isinstance(cv, bool) or not isinstance(cv, int)):
+                raise RuntimeError(f"invalid_index_type: recording 'call_index' must be int, got {{cv!r}}")
+        idx_cands = [e for e in turn_cands if type(e.get("call_index")) is int and e.get("call_index") == call_index]
         if not idx_cands:
             raise RuntimeError(
                 f"Replay miss: no entry for logical_node={{logical_node!r}}, call_index={{call_index}}"
             )
         matches = [e for e in idx_cands if _strict_equal(_normalize(e["request"]), norm)]
         if len(matches) == 1:
-            resp = dict(matches[0]["response"])
-            _validate_response(resp)
-            return resp
+            return _validate_response(matches[0].get("response"))
         if len(matches) > 1:
             branches = sorted({{str(e.get("branch", "default")) for e in matches}})
             raise RuntimeError(f"Replay ambiguous: multiple branches match {{branches}}")

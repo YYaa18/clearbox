@@ -71,7 +71,23 @@ jobs:
       - name: Verify standalone minimal Python export (M1-10)
         env:
           CLEARBOX_NATIVE_PYTHON: ${{ github.workspace }}/plugins/native/.venv/bin/python
-        run: uv run --no-sync python scripts/verify_m1_export.py
+        run: uv run --no-sync python scripts/verify_m1_export.py .clearbox/evidence/m1-10-export-py${{ matrix.python-version }}.json
+
+      - name: Run NFR-05 Worker IPC benchmark
+        env:
+          CLEARBOX_NATIVE_PYTHON: ${{ github.workspace }}/plugins/native/.venv/bin/python
+        run: uv run --no-sync python scripts/bench_worker_ipc.py .clearbox/evidence/nfr-05-ipc-py${{ matrix.python-version }}.json
 
       - name: Audit dependencies (NFR-09)
         run: uv run --no-sync python scripts/check_deps.py
+
+      - name: Upload sanitized evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-evidence-py${{ matrix.python-version }}
+          path: |
+            coverage.json
+            .clearbox/dep-audit.json
+            .clearbox/evidence/
+          if-no-files-found: warn
