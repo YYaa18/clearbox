@@ -142,14 +142,31 @@ class LocalDatabase:
                     payload_json TEXT NOT NULL,
                     PRIMARY KEY (run_id, seq)
                 );
+
+                CREATE TABLE IF NOT EXISTS agents (
+                    agent_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    recording_id TEXT,
+                    yaml_text TEXT NOT NULL,
+                    ir_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
-            # Lightweight migration for existing DB files created before r2
+            # Lightweight migrations for existing DB files created before r2 / M2
             cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "initial_state_json" not in cols:
                 self._conn.execute(
                     "ALTER TABLE runs ADD COLUMN initial_state_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            if "ir_snapshot_json" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ir_snapshot_json TEXT")
+            if "plan_json" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN plan_json TEXT")
+            if "captured_requests_json" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN captured_requests_json TEXT")
+            if "binding_map_json" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN binding_map_json TEXT")
 
     def _redact(self, obj: Any) -> Any:
         return redact_value(obj, extra_literals=self._secret_literals)
@@ -368,6 +385,13 @@ class LocalDatabase:
                 data=data,
             )
 
+    def delete_session(self, project_id: str, session_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM sessions WHERE project_id = ? AND session_id = ?",
+                (project_id, session_id),
+            )
+
     def create_run(
         self,
         *,
@@ -382,17 +406,35 @@ class LocalDatabase:
         attempt: int = 1,
         retry_of_run_id: str | None = None,
         started_at: str | None = None,
+        ir_snapshot: dict[str, Any] | None = None,
+        plan_snapshot: dict[str, Any] | None = None,
+        binding_map: dict[str, Any] | None = None,
     ) -> None:
         safe_inputs = self._redact(inputs)
         safe_init_state = self._redact(initial_state or {})
+        safe_ir = (
+            json.dumps(self._redact(ir_snapshot), ensure_ascii=False)
+            if ir_snapshot is not None
+            else None
+        )
+        safe_plan = (
+            json.dumps(self._redact(plan_snapshot), ensure_ascii=False)
+            if plan_snapshot is not None
+            else None
+        )
+        safe_bindings = (
+            json.dumps(self._redact(binding_map), ensure_ascii=False)
+            if binding_map is not None
+            else None
+        )
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO runs (
                     run_id, project_id, session_id, plan_hash, model_mode, status,
                     initial_session_version, initial_state_json, attempt, retry_of_run_id,
-                    inputs_json, started_at
-                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+                    inputs_json, started_at, ir_snapshot_json, plan_json, binding_map_json
+                ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -406,8 +448,29 @@ class LocalDatabase:
                     retry_of_run_id,
                     json.dumps(safe_inputs, ensure_ascii=False),
                     started_at or _utc_now_iso(),
+                    safe_ir,
+                    safe_plan,
+                    safe_bindings,
                 ),
             )
+
+    def save_run_captured_requests(
+        self, run_id: str, captured_requests: list[dict[str, Any]]
+    ) -> None:
+        """Persist sanitized captured model requests for immutable historical inspection (M2-10)."""
+        safe_json = json.dumps(self._redact(captured_requests), ensure_ascii=False)
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=20")
+            try:
+                self._conn.execute(
+                    "UPDATE runs SET captured_requests_json = ? WHERE run_id = ?",
+                    (safe_json, run_id),
+                )
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    raise
+            finally:
+                self._conn.execute("PRAGMA busy_timeout=5000")
 
     def mark_run_running(self, run_id: str) -> None:
         with self._lock:
@@ -589,7 +652,144 @@ class LocalDatabase:
                 "started_at": row["started_at"],
                 "ended_at": row["ended_at"],
                 "duration_ms": row["duration_ms"],
+                "ir_snapshot": (
+                    json.loads(row["ir_snapshot_json"]) if row["ir_snapshot_json"] else None
+                ),
+                "plan_snapshot": json.loads(row["plan_json"]) if row["plan_json"] else None,
+                "captured_requests": (
+                    json.loads(row["captured_requests_json"])
+                    if row["captured_requests_json"]
+                    else []
+                ),
+                "binding_map": (
+                    json.loads(row["binding_map_json"]) if row["binding_map_json"] else {}
+                ),
             }
+
+    def list_runs(
+        self, *, project_id: str = "default", session_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        self.flush_pending_finals()
+        with self._lock:
+            if session_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT run_id, project_id, session_id, plan_hash, model_mode, status,
+                           initial_session_version, final_session_version, attempt,
+                           inputs_json, outputs_json, error_json, started_at, ended_at, duration_ms
+                    FROM runs
+                    WHERE project_id = ? AND session_id = ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, session_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT run_id, project_id, session_id, plan_hash, model_mode, status,
+                           initial_session_version, final_session_version, attempt,
+                           inputs_json, outputs_json, error_json, started_at, ended_at, duration_ms
+                    FROM runs
+                    WHERE project_id = ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, limit),
+                ).fetchall()
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "project_id": r["project_id"],
+                    "session_id": r["session_id"],
+                    "plan_hash": r["plan_hash"],
+                    "model_mode": r["model_mode"],
+                    "status": r["status"],
+                    "initial_session_version": r["initial_session_version"],
+                    "final_session_version": r["final_session_version"],
+                    "attempt": r["attempt"],
+                    "inputs": json.loads(r["inputs_json"]),
+                    "outputs": json.loads(r["outputs_json"]) if r["outputs_json"] else None,
+                    "error": json.loads(r["error_json"]) if r["error_json"] else None,
+                    "started_at": r["started_at"],
+                    "ended_at": r["ended_at"],
+                    "duration_ms": r["duration_ms"],
+                }
+                for r in rows
+            ]
+
+    # --- Saved Agent IR operations (M2-05) ---
+
+    def save_agent(
+        self,
+        *,
+        agent_id: str,
+        name: str,
+        yaml_text: str,
+        ir_dict: dict[str, Any],
+        recording_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        safe_ir = self._redact(ir_dict)
+        ir_json = json.dumps(safe_ir, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agents (agent_id, name, recording_id, yaml_text, ir_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    name = excluded.name,
+                    recording_id = excluded.recording_id,
+                    yaml_text = excluded.yaml_text,
+                    ir_json = excluded.ir_json,
+                    updated_at = excluded.updated_at
+                """,
+                (agent_id, name, recording_id, yaml_text, ir_json, now),
+            )
+        return {
+            "agent_id": agent_id,
+            "name": name,
+            "recording_id": recording_id,
+            "yaml": yaml_text,
+            "ir": safe_ir,
+            "updated_at": now,
+        }
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT agent_id, name, recording_id, updated_at FROM agents ORDER BY updated_at DESC"
+            ).fetchall()
+            return [
+                {
+                    "agent_id": r["agent_id"],
+                    "name": r["name"],
+                    "recording_id": r["recording_id"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agents WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "agent_id": row["agent_id"],
+                "name": row["name"],
+                "recording_id": row["recording_id"],
+                "yaml": row["yaml_text"],
+                "ir": json.loads(row["ir_json"]),
+                "updated_at": row["updated_at"],
+            }
+
+    def delete_agent(self, agent_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM agents WHERE agent_id = ?", (agent_id,))
+            return cur.rowcount > 0
 
     # --- Trace operations ---
 

@@ -46,6 +46,13 @@ Clearbox（明盒）是一个开源、可视化、透明、跨框架的 Agent �
 uv sync --all-packages --python 3.12
 (cd plugins/native && uv sync --python 3.12)
 
+# 构建并启动 M2 可视化画布工作台（http://127.0.0.1:8765/）
+pnpm --dir apps/web install --frozen-lockfile
+pnpm --dir apps/web build
+uv run --no-sync clearbox up --host 127.0.0.1 --port 8765 --db .clearbox/demo-m2.sqlite
+pnpm --dir apps/web test
+pnpm --dir apps/web audit --prod
+
 # 启动与运行 CLI（M1 回放模式，无需 Key / 无需外网）
 uv run --no-sync clearbox validate fixtures/f01/agent.clearbox.yaml
 uv run --no-sync clearbox run fixtures/f01/agent.clearbox.yaml \

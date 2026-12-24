@@ -129,6 +129,85 @@ class RecordingBook:
     def available_branches(self) -> list[str]:
         return sorted({str(e.get("branch", "default")) for e in self.entries})
 
+    def logical_nodes_by_capability(self, capability: str) -> list[str]:
+        """Return candidate logical_node names matching ``capability`` in this recording."""
+        candidates: set[str] = set()
+        for ln, meta in self.bindings.items():
+            if str(meta.get("capability", "")) == capability:
+                candidates.add(str(ln))
+        if not self.bindings and capability == "model.chat":
+            for entry in self.entries:
+                entry_ln = entry.get("logical_node")
+                if isinstance(entry_ln, str) and entry_ln:
+                    candidates.add(entry_ln)
+        return sorted(candidates)
+
+    def resolve_logical_node(
+        self,
+        *,
+        node_id: str,
+        capability: str = "model.chat",
+        node_role: str | None = None,
+        explicit_bindings: dict[str, str] | None = None,
+    ) -> tuple[str, str]:
+        """Resolve a canvas node ID to a recording logical_node without silent guessing.
+
+        Order: explicit binding -> node.role -> exact node.id -> unique capability candidate.
+        Returns ``(logical_node, binding_source)``.
+        """
+        known_nodes = {
+            str(e.get("logical_node")) for e in self.entries if e.get("logical_node") is not None
+        } | set(self.bindings.keys())
+
+        if explicit_bindings and node_id in explicit_bindings:
+            target = explicit_bindings[node_id]
+            if target not in known_nodes:
+                raise ReplayMissError(
+                    f"Explicit binding for node {node_id!r} targets unknown logical_node {target!r} "
+                    f"(available: {sorted(known_nodes)}).",
+                    first_diff={
+                        "path": "$.logical_node",
+                        "expected": sorted(known_nodes),
+                        "actual": target,
+                        "reason": "unknown_logical_node",
+                    },
+                    available_branches=self.available_branches(),
+                )
+            return target, "explicit"
+
+        if node_role and node_role in known_nodes:
+            return node_role, "node_role"
+
+        if node_id in known_nodes:
+            return node_id, "node_id"
+
+        candidates = self.logical_nodes_by_capability(capability)
+        if len(candidates) == 1:
+            return candidates[0], "unique_capability"
+        if len(candidates) > 1:
+            raise GatewayError(
+                f"Recording binding is ambiguous for node {node_id!r} ({capability}): "
+                f"multiple candidates {candidates}. Select a logical_node before running.",
+                error_type="recording_binding_ambiguous",
+                first_diff={
+                    "path": "$.logical_node",
+                    "expected": candidates,
+                    "actual": node_id,
+                    "reason": "binding_ambiguous",
+                },
+                suggestion="Select which recording logical_node this canvas node binds to.",
+            )
+        raise ReplayMissError(
+            f"No recording logical_node matches node {node_id!r} ({capability}).",
+            first_diff={
+                "path": "$.logical_node",
+                "expected": sorted(known_nodes),
+                "actual": node_id,
+                "reason": "missing_entry",
+            },
+            available_branches=self.available_branches(),
+        )
+
     def match(
         self,
         *,
@@ -292,6 +371,7 @@ class ModelGateway:
         recording: RecordingBook | None = None,
         branch: str | None = None,
         fault_injection: str | None = None,
+        node_bindings: dict[str, str] | None = None,
         secret_literals: tuple[str, ...] = (),
     ) -> None:
         if mode != "replay":
@@ -300,6 +380,7 @@ class ModelGateway:
         self.recording = recording
         self.branch = branch
         self.fault_injection = fault_injection
+        self.node_bindings = dict(node_bindings or {})
         self.secret_literals = secret_literals
         self.outbound_attempts = 0
         self.captured_requests: list[dict[str, Any]] = []
@@ -307,8 +388,9 @@ class ModelGateway:
     def chat(self, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         """Handle a chat request and return ``(response, otel_trace_attrs)``."""
         request_id = f"req-{uuid.uuid4().hex[:12]}"
-        logical_node = str(payload.get("logical_node") or payload.get("node_id") or "brain")
-        node_id = str(payload.get("node_id") or logical_node)
+        node_id = str(payload.get("node_id") or payload.get("logical_node") or "brain")
+        logical_node = str(payload.get("logical_node") or node_id)
+        binding_source = str(payload.get("binding_source") or "node_id")
         raw_req = dict(payload.get("request") or {})
         provenance = list(payload.get("provenance") or [])
         norm_req = normalize_business_request(raw_req)
@@ -320,6 +402,7 @@ class ModelGateway:
                     "request_id": request_id,
                     "logical_node": logical_node,
                     "node_id": node_id,
+                    "binding_source": binding_source,
                     "execution_id": payload.get("execution_id"),
                     "turn": payload.get("turn", 1),
                     "call_index": payload.get("call_index", 0),
